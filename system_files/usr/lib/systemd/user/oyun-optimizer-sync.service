@@ -1,0 +1,6 @@
+[Unit]
+Description=Attach the optimizer to newly installed games
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/oyun-optimizer sync

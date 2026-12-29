@@ -1,0 +1,5 @@
+[services][org.kde.plasma-systemmonitor.desktop]
+_launch=Meta+Esc\tCtrl+Shift+Esc
+
+[services][systemsettings.desktop]
+_launch=Tools\tMeta+I

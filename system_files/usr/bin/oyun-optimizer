@@ -1,0 +1,740 @@
+#!/usr/bin/python3
+"""Console-style automatic game settings for OyunOS.
+
+Every game, whatever launcher or file it came from, is started through this
+tool. It renders at a suitable resolution, upscales with FSR, caps the frame
+rate at 60 or 30, measures the result and corrects the profile for next time.
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+# Fixed path on purpose: Heroic's sandbox changes XDG_DATA_HOME.
+DATA = os.path.join(HOME, ".local/share/oyun-optimizer")
+PROFILES = os.path.join(DATA, "profiles")
+SELF_COPY = os.path.join(DATA, "oyun-optimizer")
+STEAM_OPTIONS = "/usr/bin/oyun-optimizer run -- %command%"
+
+# (render scale divisor, graphics preset 0-3, estimated speed-up), best first.
+STEPS = [
+    (1.0, 3, 1.0),
+    (1.0, 2, 1.2),
+    (1.3, 2, 1.7),
+    (1.5, 2, 2.0),
+    (1.5, 1, 2.3),
+    (1.7, 1, 2.7),
+    (1.7, 0, 3.0),
+]
+# Below this step 60 FPS costs too much picture quality; prefer a clean 30.
+LAST_STEP_FOR_60 = 4
+MIN_RENDER_HEIGHT = 540
+HOT_CELSIUS = 87
+WARMUP_SECONDS = 90
+MIN_SAMPLES = 60
+
+ANTICHEAT = ("easyanticheat", "battleye", "beclient", "anticheat", "vanguard",
+             "gameguard", "xigncode", "nprotect")
+NOT_A_GAME = ("setup", "install", "unins", "redist", "vcredist", "dxsetup",
+              "crash", "report", "update", "patch", "helper", "dotnet")
+
+
+# ---------------------------------------------------------------- hardware
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def output_of(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def detect_gpu():
+    line = output_of("nvidia-smi", "--query-gpu=name,memory.total",
+                     "--format=csv,noheader,nounits").splitlines()
+    if line and "," in line[0]:
+        name, vram = line[0].rsplit(",", 1)
+        if vram.strip().isdigit():
+            return {"vendor": "nvidia", "name": name.strip(),
+                    "vram": int(vram), "dev": ""}
+    best = {"vendor": "unknown", "name": "", "vram": 0, "dev": ""}
+    for dev in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+        vendor = {"0x1002": "amd", "0x8086": "intel",
+                  "0x10de": "nvidia"}.get(read(dev + "/vendor"))
+        if not vendor:
+            continue
+        vram = int(read(dev + "/mem_info_vram_total") or 0) // 2**20
+        if best["vendor"] == "unknown" or vram > best["vram"]:
+            best = {"vendor": vendor, "name": read(dev + "/device"),
+                    "vram": vram, "dev": dev}
+    return best
+
+
+def gpu_sample(gpu):
+    """Return (load %, temperature C); either is None when unavailable."""
+    if gpu["vendor"] == "nvidia":
+        out = output_of("nvidia-smi",
+                        "--query-gpu=utilization.gpu,temperature.gpu",
+                        "--format=csv,noheader,nounits").splitlines()
+        try:
+            load, temp = out[0].split(",")
+            return int(load), int(temp)
+        except (IndexError, ValueError):
+            return None, None
+    load = read(gpu["dev"] + "/gpu_busy_percent") if gpu["dev"] else ""
+    temps = glob.glob(gpu["dev"] + "/hwmon/hwmon*/temp1_input") \
+        if gpu["dev"] else []
+    temp = read(temps[0]) if temps else ""
+    return (int(load) if load.isdigit() else None,
+            int(temp) // 1000 if temp.isdigit() else None)
+
+
+def detect_screen():
+    try:
+        for out in json.loads(output_of("kscreen-doctor", "-j"))["outputs"]:
+            if out.get("enabled") and out.get("connected"):
+                for mode in out["modes"]:
+                    if mode["id"] == out["currentModeId"]:
+                        return mode["size"]["width"], mode["size"]["height"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    for path in sorted(glob.glob("/sys/class/drm/card*-*/modes")):
+        if read(os.path.dirname(path) + "/status") == "connected":
+            m = re.match(r"(\d+)x(\d+)", read(path))
+            if m:
+                return int(m[1]), int(m[2])
+    return 1920, 1080
+
+
+# ---------------------------------------------------------------- decisions
+
+def new_profile(gpu, screen):
+    weak = gpu["vendor"] in ("intel", "unknown") or 0 < gpu["vram"] < 3000 \
+        or gpu["vram"] == 0
+    if weak:
+        target, step = 30, 3
+    else:
+        target, step = 60, 2 if gpu["vram"] < 6500 else 0
+    return {"target": target, "step": step, "failed": {"60": [], "30": []},
+            "no60": False, "status": "ilk ölçmə gözlənilir", "last": None,
+            "gpu": gpu["name"], "screen": list(screen), "runs": 0,
+            "enabled": True, "direct": False}
+
+
+def estimate_step(fps, step, target, last):
+    """Best looking step expected to reach the target, or None."""
+    for s in range(step + 1, last + 1):
+        if fps * STEPS[s][2] / STEPS[step][2] >= target:
+            return s
+    return None
+
+
+def decide(profile, result):
+    """Return an updated profile from one measured session.
+
+    result: fps (median), low (25th percentile), load, temp (may be None).
+    """
+    p = json.loads(json.dumps(profile))
+    p["runs"] += 1
+    p["last"] = result
+    target, step = p["target"], p["step"]
+    failed = p["failed"][str(target)]
+    load, low = result["load"], result["low"]
+    hot = result["temp"] is not None and result["temp"] >= HOT_CELSIUS
+    reached = low >= target * 0.92
+
+    if reached and not hot:
+        p["status"] = "hazır"
+        if target == 30 and not p["no60"] and (load is None or load < 45):
+            p["target"] = 60
+            p["status"] = "ehtiyat var, 60 FPS yoxlanır"
+        elif load is not None and load < 60 and step > 0 \
+                and step - 1 not in failed:
+            p["step"] = step - 1
+            p["status"] = "ehtiyat var, keyfiyyət artırılır"
+        return p
+
+    if step not in failed:
+        failed.append(step)
+
+    if hot:
+        if target == 60:
+            p["target"], p["no60"] = 30, True
+            p["status"] = "videokart çox istidir, 30 FPS-ə keçdi"
+        else:
+            p["step"] = min(step + 1, len(STEPS) - 1)
+            p["status"] = "videokart çox istidir, soyutmanı yoxla"
+        return p
+
+    if load is not None and load < 80:
+        # The processor is the limit, so rendering fewer pixels cannot help.
+        failed.remove(step)
+        if target == 60:
+            p["target"], p["no60"] = 30, True
+            p["status"] = "prosessor 60 FPS-ə çatmır, 30 seçildi"
+        else:
+            p["status"] = "prosessor bu oyun üçün zəifdir"
+        return p
+
+    if target == 60:
+        nxt = estimate_step(low, step, 60, LAST_STEP_FOR_60)
+        if nxt is not None:
+            p["step"] = nxt
+            p["status"] = "60 FPS üçün tənzimlənir"
+            return p
+        p["target"], p["no60"] = 30, True
+        if low < 30:
+            p["step"] = estimate_step(low, step, 30, len(STEPS) - 1) \
+                or len(STEPS) - 1
+        p["status"] = "ağır oyundur, 30 FPS seçildi"
+        return p
+
+    if step == len(STEPS) - 1:
+        p["status"] = "bu videokart üçün çox ağırdır"
+        return p
+    p["step"] = estimate_step(low, step, 30, len(STEPS) - 1) \
+        or len(STEPS) - 1
+    p["status"] = "30 FPS üçün tənzimlənir"
+    return p
+
+
+def render_size(screen, step):
+    w, h = screen
+    scale = max(1.0, min(STEPS[step][0], h / MIN_RENDER_HEIGHT))
+    return int(w / scale) // 2 * 2, int(h / scale) // 2 * 2
+
+
+# ---------------------------------------------------------------- profiles
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+
+def game_identity(cmd, env):
+    exe = next((a for a in reversed(cmd) if a.lower().endswith(".exe")),
+               cmd[0])
+    name = os.path.splitext(os.path.basename(exe.replace("\\", "/")))[0]
+    if env.get("SteamAppId", "0") != "0":
+        return "steam-" + env["SteamAppId"], name, exe
+    if env.get("HEROIC_APP_NAME"):
+        return "epic-" + re.sub(r"\W", "_", env["HEROIC_APP_NAME"]), name, exe
+    digest = hashlib.sha1(exe.encode()).hexdigest()[:8]
+    return "%s-%s" % (re.sub(r"\W", "_", name), digest), name, exe
+
+
+def profile_path(key):
+    return os.path.join(PROFILES, key + ".json")
+
+
+def load_profile(key, name, gpu, screen):
+    try:
+        with open(profile_path(key), encoding="utf-8") as f:
+            p = json.load(f)
+        if p["gpu"] == gpu["name"] and p["screen"] == list(screen):
+            return p
+    except (OSError, ValueError, KeyError):
+        pass
+    return dict(new_profile(gpu, screen), name=name)
+
+
+def save_profile(key, p):
+    write_atomic(profile_path(key), json.dumps(p, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------- game files
+
+def has_anticheat(folder):
+    """Look for well known anti-cheat files near the game."""
+    if not folder or not os.path.isdir(folder):
+        return False
+    base = folder.rstrip("/").count("/")
+    for root, dirs, files in os.walk(folder):
+        if any(a in n.lower() for n in dirs + files for a in ANTICHEAT):
+            return True
+        if root.count("/") - base >= 4:
+            dirs[:] = []
+    return False
+
+
+def unreal_edit(text, preset, vram):
+    """Set Unreal scalability levels that the game already lists."""
+    texture = 0 if vram < 3000 else 1 if vram < 4500 else 2 \
+        if vram < 8500 else 3
+    values = {"TextureQuality": min(texture, max(preset, 1)),
+              "AntiAliasingQuality": max(preset, 2)}
+    out, inside = [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("["):
+            inside = line.strip() == "[ScalabilityGroups]"
+        m = re.match(r"sg\.(\w+)=\d+(\s*)$", line)
+        if inside and m and m[1] != "ResolutionQuality":
+            line = "sg.%s=%d%s" % (m[1], values.get(m[1], preset), m[2])
+        out.append(line)
+    return "".join(out)
+
+
+def apply_unreal(env, exe, step, vram):
+    prefix = env.get("STEAM_COMPAT_DATA_PATH") or env.get("WINEPREFIX")
+    if not prefix:
+        return
+    own_prefix = "STEAM_COMPAT_DATA_PATH" in env
+    parts = [x.lower() for x in exe.replace("\\", "/").split("/")]
+    pattern = "drive_c/users/*/AppData/Local/*/Saved/Config/Windows*/" \
+              "GameUserSettings.ini"
+    for path in glob.glob(os.path.join(prefix, pattern)) + \
+            glob.glob(os.path.join(prefix, "pfx", pattern)):
+        project = path.replace("\\", "/").split("/")[-5].lower()
+        if not own_prefix and project not in parts:
+            continue  # another game that shares this prefix
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") \
+                else "utf-8-sig" if raw[:3] == b"\xef\xbb\xbf" else "utf-8"
+            text = raw.decode(enc)
+            new = unreal_edit(text, STEPS[step][1], vram)
+            if new != text:
+                if not os.path.exists(path + ".oyunbak"):
+                    shutil.copy2(path, path + ".oyunbak")
+                with open(path, "wb") as f:
+                    f.write(new.encode(enc))
+        except (OSError, UnicodeError) as e:
+            print("oyun-optimizer: %s: %s" % (path, e), file=sys.stderr)
+
+
+def upscaler_env(gpu, anticheat):
+    """Newer DLSS/FSR inside games that already support them."""
+    if anticheat:
+        return {}
+    if gpu["vendor"] == "nvidia" and "RTX" in gpu["name"]:
+        return {"PROTON_DLSS_UPGRADE": "1"}
+    return {}
+
+
+# ---------------------------------------------------------------- running
+
+class Meter(threading.Thread):
+    """Collects FPS from gamescope's stats pipe plus GPU load and heat."""
+
+    def __init__(self, fifo, gpu):
+        super().__init__(daemon=True)
+        self.fifo, self.gpu = fifo, gpu
+        self.fps, self.load, self.temp = [], [], []
+        self.stop = threading.Event()
+
+    def run(self):
+        fd = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        buf, first, next_gpu = b"", None, 0
+        while not self.stop.is_set():
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                chunk = b""
+            now = time.monotonic()
+            if chunk:
+                first = first or now
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                for line in lines:
+                    if line.startswith(b"fps=") and \
+                            now - first >= WARMUP_SECONDS:
+                        self.add_fps(line[4:])
+            else:
+                self.stop.wait(0.25)
+            if first and now >= next_gpu and now - first >= WARMUP_SECONDS:
+                next_gpu = now + 3
+                load, temp = gpu_sample(self.gpu)
+                if load is not None:
+                    self.load.append(load)
+                if temp is not None:
+                    self.temp.append(temp)
+        os.close(fd)
+
+    def add_fps(self, raw):
+        try:
+            value = float(raw)
+        except ValueError:
+            return
+        if value >= 5:  # loading screens and minimised windows
+            self.fps.append(value)
+
+    def result(self):
+        if len(self.fps) < MIN_SAMPLES:
+            return None
+        ordered = sorted(self.fps)
+        return {
+            "fps": round(statistics.median(ordered), 1),
+            "low": round(ordered[len(ordered) // 4], 1),
+            "load": round(statistics.median(self.load)) if self.load else None,
+            "temp": sorted(self.temp)[int(len(self.temp) * 0.9)]
+            if self.temp else None,
+        }
+
+
+def gamescope_command(profile, screen, fifo, preload):
+    w, h = render_size(screen, profile["step"])
+    cmd = ["gamescope", "-f", "-W", str(screen[0]), "-H", str(screen[1]),
+           "-w", str(w), "-h", str(h), "-r", str(profile["target"]),
+           "-T", fifo]
+    if (w, h) != tuple(screen):
+        cmd += ["-F", "fsr", "--fsr-sharpness", "5"]
+    cmd.append("--")
+    if preload:
+        # The Steam overlay belongs to the game, not to gamescope.
+        cmd += ["env", "LD_PRELOAD=" + preload]
+    return cmd
+
+
+def run_game(cmd, extra_env=None):
+    env = dict(os.environ, **(extra_env or {}))
+    # Already inside the console session, or gamescope is missing.
+    if env.get("GAMESCOPE_WAYLAND_DISPLAY") or not shutil.which("gamescope"):
+        return subprocess.call(cmd, env=env)
+
+    gpu, screen = detect_gpu(), detect_screen()
+    key, name, exe = game_identity(cmd, env)
+    profile = load_profile(key, name, gpu, screen)
+    save_profile(key, profile)
+    if not profile["enabled"] or profile["direct"]:
+        return subprocess.call(cmd, env=env)
+
+    folder = env.get("STEAM_COMPAT_INSTALL_PATH") or os.path.dirname(exe)
+    for k, v in upscaler_env(gpu, has_anticheat(folder)).items():
+        env.setdefault(k, v)
+    apply_unreal(env, exe, profile["step"], gpu["vram"])
+
+    with tempfile.TemporaryDirectory(prefix="oyun-") as tmp:
+        fifo = os.path.join(tmp, "stats")
+        os.mkfifo(fifo)
+        meter = Meter(fifo, gpu)
+        meter.start()
+        preload = env.pop("LD_PRELOAD", "")
+        started = time.monotonic()
+        code = subprocess.call(
+            gamescope_command(profile, screen, fifo, preload) + cmd, env=env)
+        meter.stop.set()
+        meter.join(10)
+
+    if code != 0 and time.monotonic() - started < 15 and not meter.fps:
+        # gamescope could not start this game: play it without upscaling.
+        if preload:
+            env["LD_PRELOAD"] = preload
+        profile["direct"] = True
+        profile["status"] = "upscale ilə açılmadı, birbaşa işləyir"
+        save_profile(key, profile)
+        return subprocess.call(cmd, env=env)
+
+    result = meter.result()
+    if result:
+        save_profile(key, decide(profile, result))
+    return code
+
+
+# ---------------------------------------------------------------- .exe files
+
+def is_game_exe(path):
+    name = os.path.basename(path).lower()
+    return name.endswith(".exe") and not any(n in name for n in NOT_A_GAME)
+
+
+def find_exes(prefix):
+    found = {}
+    for root, dirs, files in os.walk(os.path.join(prefix, "drive_c")):
+        dirs[:] = [d for d in dirs if d.lower() not in ("windows", "users")]
+        for f in files:
+            path = os.path.join(root, f)
+            if is_game_exe(path):
+                try:
+                    found[path] = os.path.getsize(path)
+                except OSError:
+                    pass
+    return found
+
+
+def add_shortcut(exe):
+    name = os.path.splitext(os.path.basename(exe))[0].replace("\n", " ")
+    quoted = re.sub(r'(["`$\\])', r"\\\1", exe).replace("\\", "\\\\") \
+        .replace("%", "%%")
+    text = ("[Desktop Entry]\nType=Application\nName=%s\n"
+            "Exec=/usr/bin/oyun-optimizer exe \"%s\"\n"
+            "Icon=applications-games\nCategories=Game;\n" % (name, quoted))
+    filename = "oyunos-%s.desktop" % hashlib.sha1(exe.encode()).hexdigest()[:10]
+    desktop = output_of("xdg-user-dir", "DESKTOP") or HOME + "/Desktop"
+    for folder in (HOME + "/.local/share/applications", desktop):
+        path = os.path.join(folder, filename)
+        write_atomic(path, text)
+        os.chmod(path, 0o755)
+
+
+def run_exe(path):
+    path = os.path.abspath(path)
+    prefix = os.path.join(HOME, "Games/Windows")
+    os.makedirs(prefix, exist_ok=True)
+    env = {"WINEPREFIX": prefix, "GAMEID": "umu-default",
+           "PROTONPATH": "GE-Proton"}
+    os.chdir(os.path.dirname(path))
+    if path.lower().endswith(".msi"):
+        cmd = ["umu-run", "msiexec", "/i", path]
+    else:
+        cmd = ["umu-run", path]
+    if is_game_exe(path):
+        return run_game(cmd, env)
+    before = find_exes(prefix)
+    code = subprocess.call(cmd, env=dict(os.environ, **env))
+    new = {p: s for p, s in find_exes(prefix).items() if p not in before}
+    if new:
+        add_shortcut(max(new, key=new.get))
+    return code
+
+
+# ---------------------------------------------------------------- launchers
+
+def vdf_parse(text):
+    tokens = re.finditer(r'"((?:\\.|[^"\\])*)"|([{}])', text)
+    root = []
+    stack, key = [root], None
+    for t in tokens:
+        if t[2] == "{":
+            child = []
+            stack[-1].append((key, child))
+            stack.append(child)
+            key = None
+        elif t[2] == "}":
+            stack.pop()
+        elif key is None:
+            key = t[1]
+        else:
+            stack[-1].append((key, t[1]))
+            key = None
+    if len(stack) != 1 or key is not None:
+        raise ValueError("damaged VDF file")
+    return root
+
+
+def vdf_write(node, depth=0):
+    tab, out = "\t" * depth, []
+    for key, value in node:
+        if isinstance(value, list):
+            out.append('%s"%s"\n%s{\n%s%s}\n' % (
+                tab, key, tab, vdf_write(value, depth + 1), tab))
+        else:
+            out.append('%s"%s"\t\t"%s"\n' % (tab, key, value))
+    return "".join(out)
+
+
+def vdf_child(node, name):
+    for key, value in node:
+        if key.lower() == name.lower() and isinstance(value, list):
+            return value
+    child = []
+    node.append((name, child))
+    return child
+
+
+def vdf_attach(text, appids):
+    """Add our launch option to games that have none. None if unchanged."""
+    root = vdf_parse(text)
+    node = root
+    for name in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps"):
+        node = vdf_child(node, name)
+    changed = False
+    for appid in appids:
+        app = vdf_child(node, appid)
+        current = next((v for k, v in app if k.lower() == "launchoptions"), "")
+        if not current:
+            app[:] = [(k, v) for k, v in app if k.lower() != "launchoptions"]
+            app.append(("LaunchOptions", STEAM_OPTIONS))
+            changed = True
+    return vdf_write(root) if changed else None
+
+
+def steam_games(steam):
+    folders = {steam}
+    folders.update(re.findall(r'"path"\s+"([^"]+)"',
+                              read(steam + "/steamapps/libraryfolders.vdf")))
+    ids = []
+    for folder in sorted(folders):
+        for acf in glob.glob(folder + "/steamapps/appmanifest_*.acf"):
+            text = read(acf)
+            appid = re.search(r'"appid"\s+"(\d+)"', text)
+            name = re.search(r'"name"\s+"([^"]*)"', text)
+            if appid and name and not re.match(
+                    r"Proton|Steam Linux Runtime|Steamworks", name[1]):
+                ids.append(appid[1])
+    return sorted(set(ids))
+
+
+def running(name):
+    return bool(output_of("pgrep", "-x", name))
+
+
+def backup(path):
+    if not os.path.exists(path + ".oyunbak"):
+        shutil.copy2(path, path + ".oyunbak")
+
+
+def sync_steam():
+    steam = HOME + "/.local/share/Steam"
+    if running("steam"):
+        return  # Steam would overwrite the file when it closes
+    ids = steam_games(steam)
+    for path in glob.glob(steam + "/userdata/*/config/localconfig.vdf"):
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        new = vdf_attach(text, ids)
+        if new:
+            backup(path)
+            write_atomic(path, new)
+
+
+def heroic_attach(data):
+    """Add our wrapper to the default settings and every game entry."""
+    changed = False
+    for value in data.values():
+        if isinstance(value, dict) and \
+                ("wrapperOptions" in value or "winePrefix" in value):
+            wrappers = value.setdefault("wrapperOptions", [])
+            if not any("oyun-optimizer" in w.get("exe", "") for w in wrappers):
+                wrappers.insert(0, {"exe": SELF_COPY, "args": "run --"})
+                changed = True
+    return changed
+
+
+def sync_heroic():
+    if running("heroic"):
+        return
+    base = HOME + "/.var/app/com.heroicgameslauncher.hgl/config/heroic"
+    for path in [base + "/config.json"] + glob.glob(base + "/GamesConfig/*.json"):
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and heroic_attach(data):
+            backup(path)
+            write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def sync_lutris():
+    if running("lutris"):
+        return
+    import yaml
+    for folder in (HOME + "/.local/share/lutris", HOME + "/.config/lutris"):
+        if not os.path.isdir(folder):
+            continue
+        path = folder + "/system.yml"
+        data = yaml.safe_load(read(path)) or {}
+        system = data.setdefault("system", {})
+        if not system.get("prefix_command"):
+            system["prefix_command"] = "/usr/bin/oyun-optimizer run --"
+            if os.path.exists(path):
+                backup(path)
+            write_atomic(path, yaml.safe_dump(data, allow_unicode=True))
+
+
+def sync():
+    os.makedirs(PROFILES, exist_ok=True)
+    if os.path.realpath(__file__) != os.path.realpath(SELF_COPY):
+        shutil.copyfile(__file__, SELF_COPY)
+        os.chmod(SELF_COPY, 0o755)
+    failed = 0
+    for step in (sync_steam, sync_heroic, sync_lutris):
+        try:
+            step()
+        except Exception as e:  # one damaged launcher must not block others
+            print("oyun-optimizer: %s: %s" % (step.__name__, e),
+                  file=sys.stderr)
+            failed = 1
+    return failed
+
+
+# ---------------------------------------------------------------- user view
+
+def all_profiles():
+    for path in sorted(glob.glob(PROFILES + "/*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                yield os.path.basename(path)[:-5], json.load(f)
+        except (OSError, ValueError):
+            continue
+
+
+def status(gui):
+    lines = []
+    for key, p in all_profiles():
+        w, h = render_size(p["screen"], p["step"])
+        last = "%s FPS" % p["last"]["fps"] if p["last"] else "-"
+        lines.append("%s [%s]\n  hədəf %d FPS, %dx%d -> %dx%d, son ölçmə %s\n"
+                     "  %s" % (p.get("name", key), key, p["target"], w, h,
+                               *p["screen"], last,
+                               p["status"] if p["enabled"] else "söndürülüb"))
+    text = "\n\n".join(lines) or "Hələ oyun açılmayıb."
+    if gui:
+        return subprocess.call(["kdialog", "--title", "Oyun Optimizasiyası",
+                                "--msgbox", text])
+    print(text)
+    return 0
+
+
+def change(key, action):
+    for k, p in all_profiles():
+        if k == key:
+            if action == "reset":
+                os.remove(profile_path(k))
+            else:
+                p["enabled"] = action == "on"
+                save_profile(k, p)
+            return 0
+    print("Belə profil yoxdur: " + key, file=sys.stderr)
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="oyun-optimizer")
+    sub = ap.add_subparsers(dest="action", required=True)
+    sub.add_parser("run").add_argument("cmd", nargs=argparse.REMAINDER)
+    sub.add_parser("exe").add_argument("file")
+    sub.add_parser("sync")
+    sub.add_parser("status").add_argument("--gui", action="store_true")
+    for name in ("on", "off", "reset"):
+        sub.add_parser(name).add_argument("game")
+    a = ap.parse_args()
+    if a.action == "run":
+        cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+        if not cmd:
+            ap.error("no game command given")
+        return run_game(cmd)
+    if a.action == "exe":
+        return run_exe(a.file)
+    if a.action == "sync":
+        return sync()
+    if a.action == "status":
+        return status(a.gui)
+    return change(a.game, a.action)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

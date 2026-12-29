@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for newly installed games
+
+[Timer]
+OnStartupSec=5s
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

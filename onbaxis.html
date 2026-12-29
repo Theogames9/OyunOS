@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="az"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OyunOS önbaxış</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:#eef2f4;background:#0d1316;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;border-radius:6px}
+button:focus-visible{outline:2px solid #7fd1b9;outline-offset:2px}
+#bar{display:flex;gap:4px;align-items:center;padding:8px 12px;background:#080c0e;flex-wrap:wrap}
+#bar span{color:#94a3a8;margin-left:auto;font-size:13px}
+#bar button{padding:6px 12px}#bar button[aria-current=true]{background:#25423c}
+#screen{flex:1;position:relative;overflow:hidden}
+section{position:absolute;inset:0;display:none;overflow:auto}section.on{display:flex}
+.center{flex-direction:column;align-items:center;justify-content:center;gap:22px;background:#000;text-align:center;padding:20px}
+.logo{font-size:44px;font-weight:600}
+.spin{width:38px;height:38px;border:3px solid #24443c;border-top-color:#7fd1b9;border-radius:50%;animation:s 1s linear infinite}@keyframes s{to{transform:rotate(1turn)}}
+.menu{text-align:left;border:1px solid #566;padding:14px;min-width:min(420px,90vw);font-family:Consolas,monospace}.menu button{display:block;width:100%;text-align:left;padding:6px 10px;border-radius:0}.menu button:first-of-type{background:#dfe6e8;color:#000}
+.inst{background:#f3f5f5;color:#1c2528;flex-direction:column;padding:4vh 6vw;gap:20px}
+.inst h1{font-size:26px;font-weight:600}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.tile{background:#fff;border:1px solid #cfd8da;padding:16px;text-align:left}.tile b{display:block}.tile small{color:#a04400}.tile.ok small{color:#2b6b57}
+.go{background:#1f6f5a;color:#fff;padding:11px 22px;align-self:flex-end}.go:disabled{background:#a9b6b8;cursor:not-allowed}
+.prog{height:8px;background:#d5dddf;border-radius:4px}.prog i{display:block;height:100%;width:0;background:#1f6f5a;border-radius:4px;transition:width .3s}
+#desk{background:linear-gradient(160deg,#12333a,#1d5a52 55%,#d08c4f 130%)}
+.icons{position:absolute;top:16px;left:12px;display:grid;gap:8px}.icons button{width:92px;padding:8px 4px;font-size:13px;text-shadow:0 1px 3px #000}.icons button:hover,#task button:hover{background:#ffffff22}
+.ic{display:grid;place-items:center;width:40px;height:40px;margin:0 auto 4px;border-radius:9px;font-weight:700;font-size:15px;text-shadow:none}
+#task{position:absolute;bottom:0;left:0;right:0;height:48px;background:#141b1ef2;display:flex;align-items:center;justify-content:center;gap:4px}
+#task button{padding:5px}#task .ic{width:32px;height:32px;margin:0;font-size:12px;border-radius:7px}
+#clock{position:absolute;right:14px;text-align:right;font-size:12px}
+.win{position:absolute;display:none;background:#1b2326;border:1px solid #35454a;border-radius:9px;box-shadow:0 14px 40px #0008;width:min(660px,94vw);left:50%;top:5vh;transform:translateX(-50%);max-height:calc(100% - 48px - 7vh);overflow:auto}.win.on{display:block}
+.win header{display:flex;justify-content:space-between;align-items:center;padding:8px 8px 8px 16px;background:#222c30;position:sticky;top:0}.win header button{padding:4px 12px}.win header button:hover{background:#b3372b}
+.win>div{padding:16px}
+#start{top:auto;bottom:58px;width:min(560px,94vw)}.apps{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px}.apps button{padding:10px 4px;font-size:13px}.apps button:hover{background:#ffffff18}
+table{width:100%;border-collapse:collapse}td,th{padding:9px 6px;text-align:left;border-bottom:1px solid #303e42;font-weight:400}th{color:#9fb0b5;font-size:13px}
+@media(max-width:600px){#clock{display:none}#bar span{margin:0}.hide{display:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<nav id="bar"><button data-go="usb">USB menyusu</button><button data-go="boot">Açılış</button><button data-go="inst">Quraşdırma</button><button data-go="copy">Köçürmə</button><button data-go="desk">Masaüstü</button><span>Bu maketdir: real ekranlar bir qədər fərqlənəcək</span></nav>
+<main id="screen">
+<section id="usb" class="center"><div class="menu"><p>OyunOS</p><br><button data-go="boot">Install OyunOS</button><button data-go="boot">Test this media &amp; install</button><button data-go="boot">Troubleshooting</button></div></section>
+<section id="boot" class="center"><div class="logo">OyunOS</div><div class="spin"></div></section>
+<section id="inst" class="inst"><h1>Quraşdırma</h1><p>Hər bölməni aç və tamamla. Seçilən diskdəki fayllar silinə bilər.</p>
+<div class="grid" id="tiles"></div><button class="go" id="begin" disabled>Quraşdırmağa başla</button></section>
+<section id="copy" class="inst"><h1>Sistem köçürülür</h1><div class="prog"><i id="p"></i></div><p id="pt"></p><button class="go" id="reboot" disabled data-go="desk">Yenidən başlat</button></section>
+<section id="desk"><div class="icons" id="icons"></div>
+<div class="win" id="start"><div><div class="apps" id="apps"></div></div></div>
+<div class="win" id="opt"><header>Oyun Optimizasiyası<button data-close aria-label="Bağla">✕</button></header><div><p>Nümunə rəqəmlər, real ölçmə deyil.</p><table><tr><th>Oyun<th>Hədəf<th class="hide">Oyun ölçüsü<th>Vəziyyət
+<tr><td>Yüngül oyun<td>60 FPS<td class="hide">1920×1080<td>hazır
+<tr><td>Orta oyun<td>60 FPS<td class="hide">1280×720 → 1080p FSR<td>hazır
+<tr><td>Ağır oyun<td>30 FPS<td class="hide">1280×720 → 1080p FSR<td>ağır oyundur, 30 FPS seçildi</table></div></div>
+<div class="win" id="app"><header><span id="an"></span><button data-close aria-label="Bağla">✕</button></header><div id="ad"></div></div>
+<div id="task"></div></section></main>
+<script>
+const $=s=>document.querySelector(s),A=[
+["Fayllar","F","#e8b64c","File Explorer kimi: disklər, qovluqlar, axtarış. Qısayol: Win+E"],
+["Firefox","W","#e87a3e","İnternet brauzeri"],
+["Steam","S","#8fb8de","Oyunlar yüklənəndə optimizasiya aləti özü qoşulur"],
+["Epic (Heroic)","E","#c9c9d6","Epic Games kitabxanan Heroic proqramında açılır"],
+["qBittorrent","qB","#79a9e8","Torrent və maqnit linklər burada açılır"],
+["Mağaza","M","#a48be0","Bazaar: proqramları bir kliklə qur və sil"],
+["Ayarlar","A","#9fb0b5","Ekran, səs, şəbəkə, istifadəçilər. Qısayol: Win+I"],
+["Optimizasiya","60","#7fd1b9",""],
+["ONLYOFFICE","O","#e08f6b","Word, Excel və PowerPoint faylları"],
+["Paint","P","#e39bc0","KolourPaint"],
+["Kalkulyator","=","#8cc7b0","KCalc"],
+["Tapşırıqlar","T","#d9c06a","Task Manager kimi. Qısayol: Ctrl+Shift+Esc"]];
+const ic=a=>`<span class="ic" style="background:${a[2]};color:#10181a">${a[1]}</span>`;
+const close=()=>document.querySelectorAll(".win").forEach(w=>w.classList.remove("on"));
+function open_(i){close();if(A[i][0]=="Optimizasiya")return $("#opt").classList.add("on");$("#an").textContent=A[i][0];$("#ad").textContent=A[i][3];$("#app").classList.add("on")}
+const btn=(i,l)=>`<button data-app="${i}" aria-label="${A[i][0]}" title="${A[i][0]}">${ic(A[i])}${l?A[i][0]:""}</button>`;
+$("#icons").innerHTML=[0,2,3,7].map(i=>btn(i,1)).join("");$("#apps").innerHTML=A.map((_,i)=>btn(i,1)).join("");
+$("#task").innerHTML=`<button id="sb" aria-label="Start" title="Start"><span class="ic" style="background:#7fd1b9;color:#10181a">⊞</span></button>`+[0,1,2,3,4,5,6].map(i=>btn(i,0)).join("")+'<div id="clock"></div>';
+const T=[["Dil və klaviatura","Azərbaycan dili seçildi"],["Disk","Disk seçildi"],["İstifadəçi","Ad və parol yazıldı"],["Şəbəkə","Wi-Fi qoşuldu"]];
+$("#tiles").innerHTML=T.map((t,i)=>`<button class="tile" data-t="${i}"><b>${t[0]}</b><small>Tamamlanmayıb</small></button>`).join("");
+let timer;
+function go(id){clearInterval(timer);close();document.querySelectorAll("section").forEach(s=>s.classList.toggle("on",s.id==id));document.querySelectorAll("#bar button").forEach(b=>b.setAttribute("aria-current",b.dataset.go==id));
+if(id=="boot")timer=setInterval(()=>go("inst"),2200);
+if(id=="copy"){let n=0;$("#reboot").disabled=true;timer=setInterval(()=>{n=Math.min(100,n+4);$("#p").style.width=n+"%";$("#pt").textContent=n<100?n+"%":"Bitdi. Fləşkartı çıxar və yenidən başlat.";if(n==100){clearInterval(timer);$("#reboot").disabled=false}},140)}}
+document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;
+if(b.dataset.go)go(b.dataset.go);else if(b.dataset.app)open_(+b.dataset.app);else if("close"in b.dataset)close();
+else if(b.id=="sb"){const o=$("#start").classList.contains("on");close();if(!o)$("#start").classList.add("on")}
+else if(b.dataset.t){b.classList.add("ok");b.querySelector("small").textContent=T[b.dataset.t][1];$("#begin").disabled=document.querySelectorAll(".tile.ok").length<T.length}
+else if(b.id=="begin")go("copy")});
+const tick=()=>{const d=new Date,z=n=>String(n).padStart(2,"0");$("#clock").innerHTML=z(d.getHours())+":"+z(d.getMinutes())+"<br>"+z(d.getDate())+"."+z(d.getMonth()+1)+"."+d.getFullYear()};tick();setInterval(tick,1e4);go("usb");
+</script></body></html>

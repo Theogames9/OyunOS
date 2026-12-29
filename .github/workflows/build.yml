@@ -1,0 +1,64 @@
+name: Build system image
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/README.md']
+  schedule:
+    - cron: '05 10 * * 1'
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: python3 -m unittest discover -s tests -v
+      - run: bash -n build_files/build.sh && bash -n system_files/usr/libexec/oyunos-apps
+
+  build:
+    needs: test
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: oyunos, base: bazzite }
+          - { name: oyunos-nvidia, base: bazzite-nvidia-open }
+          - { name: oyunos-nvidia-old, base: bazzite-nvidia }
+    env:
+      SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
+      - name: Build
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "IMAGE=ghcr.io/${owner}/${{ matrix.name }}" >> "$GITHUB_ENV"
+          podman build --pull=newer --build-arg BASE_IMAGE=ghcr.io/ublue-os/${{ matrix.base }}:stable \
+            --tag "ghcr.io/${owner}/${{ matrix.name }}:latest" .
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        run: |
+          podman push --digestfile=/tmp/digest "$IMAGE:latest"
+          echo "DIGEST=$(< /tmp/digest)" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: env.SIGNING_SECRET != ''
+        with:
+          cosign-release: 'v3.1.5'
+      - name: Sign
+        if: env.SIGNING_SECRET != ''
+        env:
+          COSIGN_PASSWORD: ''
+        run: cosign sign -y --new-bundle-format=false --use-signing-config=false --key env://SIGNING_SECRET "$IMAGE@$DIGEST"
+      - name: Warn when unsigned
+        if: env.SIGNING_SECRET == ''
+        run: echo "::warning::Image is not signed. Add SIGNING_SECRET before sharing it with other people."

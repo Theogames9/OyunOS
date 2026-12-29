@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Installs the default apps on the first boot that has internet access.
+set -uo pipefail
+flatpak remote-add --if-not-exists --system flathub /etc/flatpak/remotes.d/flathub.flatpakrepo || true
+failed=0
+while read -r app; do
+    [[ -z "$app" ]] && continue
+    flatpak install --system --noninteractive --or-update flathub "$app" || failed=1
+done < /usr/share/oyunos/flatpaks
+
+# Heroic (Epic) must be able to reach the optimizer and its saved profiles.
+flatpak override --system --filesystem=xdg-data/oyun-optimizer:create com.heroicgameslauncher.hgl || failed=1
+
+if [[ $failed -eq 0 ]]; then
+    mkdir -p /var/lib/oyunos
+    touch /var/lib/oyunos/apps-done
+fi
+exit "$failed"

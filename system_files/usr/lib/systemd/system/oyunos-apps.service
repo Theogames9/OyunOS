@@ -1,0 +1,14 @@
+[Unit]
+Description=Install OyunOS default apps
+Wants=network-online.target
+After=network-online.target bazzite-flatpak-manager.service
+ConditionPathExists=!/var/lib/oyunos/apps-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/oyunos-apps
+Restart=on-failure
+RestartSec=120
+
+[Install]
+WantedBy=multi-user.target

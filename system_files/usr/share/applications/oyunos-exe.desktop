@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Windows proqramını aç
+Comment=Windows oyun və quraşdırma fayllarını optimizasiya ilə açır
+Exec=/usr/bin/oyun-optimizer exe %f
+Icon=application-x-ms-dos-executable
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;
+NoDisplay=true

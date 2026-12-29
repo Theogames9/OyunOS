@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Oyun Optimizasiyası
+Comment=Oyunların FPS hədəfi və keyfiyyət profilləri
+Exec=/usr/bin/oyun-optimizer status --gui
+Icon=applications-games
+Categories=Game;Settings;

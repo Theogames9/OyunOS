@@ -1,0 +1,7 @@
+[Default Applications]
+application/x-ms-dos-executable=oyunos-exe.desktop
+application/x-msdownload=oyunos-exe.desktop
+application/vnd.microsoft.portable-executable=oyunos-exe.desktop
+application/x-msi=oyunos-exe.desktop
+application/x-bittorrent=org.qbittorrent.qBittorrent.desktop
+x-scheme-handler/magnet=org.qbittorrent.qBittorrent.desktop
