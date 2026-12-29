@@ -2,7 +2,7 @@ name: Build system image
 on:
   push:
     branches: [main]
-    paths-ignore: ['**/README.md']
+    paths-ignore: ['**/README.md', '.github/workflows/iso.yml', 'disk_config/**']
   schedule:
     - cron: '05 10 * * 1'
   workflow_dispatch:
