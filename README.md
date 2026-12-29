@@ -5,6 +5,52 @@ Windows kimi istifadə olunan, oyunları özü tənzimləyən sistem. Bazası Ba
 
 **Vəziyyət:** ilk layihə, real oyun kompüterində hələ sınanmayıb.
 
+## Linux Mint: addım-addım
+
+Hər qutunun sağındakı düymə ilə kopyala, terminalda **Ctrl + Shift + V** ilə yapışdır, **Enter** bas.
+
+**1.** Lazımi proqramlar (parol yazanda görünmür):
+
+```bash
+sudo apt update && sudo apt install -y git curl
+```
+
+**2.** Claude Code:
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+**3.** Terminalı bağla, yenidən aç. Layihəni yüklə:
+
+```bash
+git clone https://github.com/Theogames9/OyunOS.git
+```
+
+**4.** Claude-u aç:
+
+```bash
+cd ~/OyunOS && claude
+```
+
+**5.** Claude-a bunu yaz:
+
+```text
+README-ni oxu. Bu kompüterdə Linux Mint 21.3 və GT 420 var. Driver Manager axtarışda donur. Kartı və drayveri yoxla, nvidia-driver-390-ı qurmağıma kömək et, sonra install.sh ilə oyun kitabxanasını qurub sına. Azərbaycanca və qısa yaz.
+```
+
+**6.** Kompüter yenidən başlayandan sonra həmin söhbətə qayıtmaq:
+
+```bash
+cd ~/OyunOS && claude --continue
+```
+
+NVIDIA drayverini Claude-suz qurmaq (yalnız GT 400/500 kimi köhnə kartlar):
+
+```bash
+sudo apt install nvidia-driver-390
+```
+
 ## Quraşdırmaq (Bazzite, Linux Mint, Ubuntu)
 
 Hazır Linux-da terminalı aç və yaz (sudo yazma):
