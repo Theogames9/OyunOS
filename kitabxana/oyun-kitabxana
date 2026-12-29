@@ -152,9 +152,13 @@ class Job:
         import pty
         if self.cancelled:
             return 1, ""
-        if shutil.which("systemd-inhibit"):
-            cmd = ["systemd-inhibit", "--what=idle:sleep", "--who=Kitabxana",
-                   "--why=Oyun yüklənir"] + cmd
+        # Keep the computer awake if the system lets us; download in any case.
+        awake = ["systemd-inhibit", "--what=idle:sleep", "--who=Kitabxana",
+                 "--why=Oyun yüklənir"]
+        if shutil.which(awake[0]) and subprocess.call(
+                awake + ["true"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            cmd = awake + cmd
         master, slave = pty.openpty()
         self.proc = subprocess.Popen(
             cmd, stdin=slave, stdout=slave, stderr=slave,
