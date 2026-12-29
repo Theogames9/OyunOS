@@ -1,0 +1,735 @@
+#!/usr/bin/python3
+"""Console-style game library for Bazzite / OyunOS.
+
+One screen for every game source. "Install" works in the background and
+"Play" starts the game through oyun-optimizer. The user interface is a local
+web page shown full screen; this process serves it and does the work.
+"""
+import glob
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".local/share/oyun-kitabxana")
+GAMES = os.path.join(HOME, "Games/Kitabxana")
+PROFILES = os.path.join(HOME, ".local/share/oyun-optimizer/profiles")
+CACHE = os.path.join(DATA, "cache.json")
+JOBS = os.path.join(DATA, "jobs.json")
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or DATA,
+                       "oyun-kitabxana.json")
+STEAM = os.path.join(HOME, ".local/share/Steam")
+HEROIC_APP = "com.heroicgameslauncher.hgl"
+HEROIC = os.path.join(HOME, ".var/app", HEROIC_APP, "config/heroic")
+FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+BREW = "/home/linuxbrew/.linuxbrew/bin"
+FIREFOX = "org.mozilla.firefox"
+PLAYSTATION = os.path.join(HOME, "Games/PlayStation")
+RETROARCH, PCSX2 = "org.libretro.RetroArch", "net.pcsx2.PCSX2"
+PS1_CORE = os.path.join(HOME, ".var/app", RETROARCH, "config/retroarch/cores",
+                        "pcsx_rearmed_libretro.so")
+PS1_CORE_URL = "https://buildbot.libretro.com/nightly/linux/x86_64/latest/" \
+               "pcsx_rearmed_libretro.so.zip"
+PS2_CONFIG = os.path.join(HOME, ".var/app", PCSX2, "config/PCSX2")
+STEAM_ART = "https://cdn.cloudflare.steamstatic.com/steam/apps/%s/%s"
+
+
+# ------------------------------------------------------------------- helpers
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def store(path, value, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def text_of(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "game-library"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def optimizer():
+    for path in ("/usr/bin/oyun-optimizer",
+                 HOME + "/.local/share/oyun-optimizer/oyun-optimizer"):
+        if os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def measured(game):
+    """What oyun-optimizer learned about a game the last time it ran."""
+    source, ref = game["source"], re.sub(r"\W", "_", game["ref"])
+    key = {"steam": "steam-" + ref, "epic": "epic-" + ref,
+           "gog": "epic-" + ref}.get(source, re.sub(r"\W", "_", game["id"]))
+    p = load(os.path.join(PROFILES, key + ".json"), {})
+    fps = (p.get("last") or {}).get("fps")
+    if not fps:
+        return None
+    return {"fps": round(fps), "smooth": fps >= 27}
+
+
+def tool(name):
+    return shutil.which(name) or shutil.which(name, path=BREW) or name
+
+
+def spawn(cmd, env=None):
+    return subprocess.Popen(cmd, env=dict(os.environ, **(env or {})),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# ------------------------------------------------------------ progress output
+
+UNITS = {"": 1, "k": 1e3, "K": 1024, "M": 1024**2, "G": 1024**3}
+
+
+def parse_progress(text):
+    """Read the newest progress line of aria2c or flatpak."""
+    found = {}
+    aria = re.findall(r"\((\d+)%\)[^\]]*?DL:([\d.]+)([KMG]?)i?B"
+                      r"(?:[^\]]*?ETA:(\w+))?", text)
+    if aria:
+        pct, speed, unit, eta = aria[-1]
+        return {"pct": int(pct), "speed": float(speed) * UNITS[unit],
+                "eta": eta}
+    pct = re.findall(r"(\d+)%", text)
+    if pct:
+        found["pct"] = int(pct[-1])
+        part = re.findall(r"(\d+)/(\d+)\D", text)
+        if part and 0 < int(part[-1][0]) <= int(part[-1][1]):
+            n, total = map(int, part[-1])
+            found["pct"] = int(((n - 1) + found["pct"] / 100) / total * 100)
+    speed = re.findall(r"([\d.]+)\s?([kMG]?)B/s", text)
+    if speed:
+        found["speed"] = float(speed[-1][0]) * UNITS[speed[-1][1]]
+    return found
+
+
+class Job:
+    """One background download."""
+
+    def __init__(self, game):
+        self.game = game
+        self.state = {"state": "queued"}
+        self.proc = None
+        self.cancelled = False
+
+    def run_command(self, cmd):
+        """Run cmd on a terminal so that it prints progress."""
+        import pty
+        if self.cancelled:
+            return 1, ""
+        if shutil.which("systemd-inhibit"):
+            cmd = ["systemd-inhibit", "--what=idle:sleep", "--who=Kitabxana",
+                   "--why=Oyun yüklənir"] + cmd
+        master, slave = pty.openpty()
+        self.proc = subprocess.Popen(
+            cmd, stdin=slave, stdout=slave, stderr=slave,
+            env=dict(os.environ, LC_ALL="C.UTF-8", TERM="xterm",
+                     COLUMNS="160"), start_new_session=True)
+        os.close(slave)
+        if self.cancelled:
+            self.cancel()
+        tail = ""
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:  # the terminal closes when the command ends
+                break
+            if not chunk:
+                break
+            tail = (tail + chunk.decode("utf-8", "replace"))[-4000:]
+            progress = parse_progress(tail[-600:])
+            if progress:
+                self.state = dict({"state": "downloading"}, **progress)
+        os.close(master)
+        return self.proc.wait(), tail
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+# -------------------------------------------------------------------- sources
+
+def flatpak_installed():
+    try:
+        out = subprocess.run(["flatpak", "list", "--app",
+                              "--columns=application"], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(out.split())
+
+
+def steam_libraries():
+    text = text_of(STEAM + "/steamapps/libraryfolders.vdf")
+    return {os.path.realpath(p) for p in
+            [STEAM] + re.findall(r'"path"\s+"([^"]+)"', text)}
+
+
+def vdf_value(text, key):
+    m = re.search(r'"%s"\s+"([^"]*)"' % key, text, re.I)
+    return m[1] if m else ""
+
+
+def steam_manifests():
+    """Installed or downloading Steam games: {appid: (name, state)}."""
+    games = {}
+    for folder in steam_libraries():
+        for path in glob.glob(folder + "/steamapps/appmanifest_*.acf"):
+            text = text_of(path)
+            appid, name = vdf_value(text, "appid"), vdf_value(text, "name")
+            if not appid or re.match(
+                    r"Proton|Steam Linux Runtime|Steamworks", name):
+                continue
+            flags = int(vdf_value(text, "StateFlags") or 0)
+            total = int(vdf_value(text, "BytesToDownload") or 0)
+            done = int(vdf_value(text, "BytesDownloaded") or 0)
+            if flags & 4:
+                state = {"state": "installed"}
+            else:
+                state = {"state": "downloading",
+                         "pct": done * 100 // total if total else 0}
+            games[appid] = (name, state)
+    return games
+
+
+def steam_played_ids():
+    """Games this Steam account has used, from Steam's own settings."""
+    ids = set()
+    for path in glob.glob(STEAM + "/userdata/*/config/localconfig.vdf"):
+        m = re.search(r'\n(\t+)"apps"\s*\n\1\{\n(.*?)\n\1\}', text_of(path),
+                      re.S | re.I)
+        if m:
+            ids.update(re.findall(r'^%s\t"(\d+)"\s*$' % m[1], m[2], re.M))
+    return ids
+
+
+def heroic_games():
+    """Epic and GOG libraries, as Heroic last saw them."""
+    epic_done = set(load(
+        HEROIC + "/legendaryConfig/legendary/installed.json", {}) or {})
+    gog = load(HEROIC + "/gog_store/installed.json", {})
+    gog_done = {g.get("appName") for g in gog.get("installed", [])
+                if isinstance(g, dict)}
+    out = []
+    for source, runner, file, key, done in (
+            ("epic", "legendary", "legendary_library", "library", epic_done),
+            ("gog", "gog", "gog_library", "games", gog_done)):
+        data = load(HEROIC + "/store_cache/%s.json" % file, {})
+        for g in data.get(key) or []:
+            if not isinstance(g, dict) or not g.get("app_name") \
+                    or (g.get("install") or {}).get("is_dlc"):
+                continue
+            out.append({"id": source + ":" + g["app_name"], "source": source,
+                        "runner": runner, "ref": g["app_name"],
+                        "name": g.get("title") or g["app_name"],
+                        "art": g.get("art_square") or "",
+                        "hero": g.get("art_cover") or "",
+                        "installed": g["app_name"] in done})
+    return out
+
+
+def local_games():
+    """Shortcuts made by oyun-optimizer for installed Windows games."""
+    out = []
+    for path in glob.glob(HOME + "/.local/share/applications/oyunos-*.desktop"):
+        m = re.search(r"^Name=(.+)$", text_of(path), re.M)
+        if m and not path.endswith("oyunos-exe.desktop"):
+            ref = os.path.basename(path)
+            out.append({"id": "local:" + ref, "source": "local", "ref": ref,
+                        "path": path, "name": m[1], "installed": True})
+    return out
+
+
+def disc_games(flatpaks):
+    """The player's own PS1 and PS2 discs, copied into two folders."""
+    out = []
+    for console, app, kinds in (
+            ("PS1", RETROARCH, ("cue", "chd", "pbp", "m3u", "iso")),
+            ("PS2", PCSX2, ("iso", "chd", "cso"))):
+        ready = app in flatpaks and (console == "PS2"
+                                     or os.path.exists(PS1_CORE))
+        folder = os.path.join(PLAYSTATION, console)
+        for path in sorted(glob.glob(folder + "/**/*", recursive=True)):
+            name, ext = os.path.splitext(os.path.basename(path))
+            if ext[1:].lower() not in kinds or not os.path.isfile(path):
+                continue
+            ref = console + "/" + os.path.relpath(path, folder)
+            out.append({"id": "ps:" + ref, "source": "ps", "ref": ref,
+                        "name": re.sub(r"\s*[\[(].*?[\])]", "", name) or name,
+                        "about": console, "path": path, "app": app,
+                        "console": console, "installed": ready})
+    return out
+
+
+def find_ps2_bios():
+    """PCSX2 needs the start-up file of the player's own console."""
+    for path in sorted(glob.glob(PLAYSTATION + "/BIOS/*")):
+        if os.path.isfile(path) and os.path.getsize(path) >= 4 * 1024**2:
+            return path
+    return None
+
+
+def prepare_ps2(bios, light):
+    """Give PCSX2 its settings, so that it never shows its own windows."""
+    folder = os.path.join(PS2_CONFIG, "bios")
+    os.makedirs(folder, exist_ok=True)
+    name = os.path.basename(bios)
+    if not os.path.exists(os.path.join(folder, name)):
+        shutil.copy(bios, folder)
+    ini = os.path.join(PS2_CONFIG, "inis/PCSX2.ini")
+    if not os.path.exists(ini):
+        os.makedirs(os.path.dirname(ini), exist_ok=True)
+        with open(ini, "w", encoding="utf-8") as f:
+            f.write("[UI]\nSettingsVersion = 1\nSetupWizardIncomplete = false\n"
+                    "[Filenames]\nBIOS = %s\n[EmuCore/GS]\nRenderer = %d\n"
+                    "upscale_multiplier = 1\n" % (name, 12 if light else -1))
+
+
+# -------------------------------------------------------------------- library
+
+class Library:
+    def __init__(self):
+        self.catalog = load(os.path.join(HERE, "catalog.json"), [])
+        self.cache = load(CACHE, {})
+        self.jobs, self.running, self.errors = {}, {}, {}
+        self.lock = threading.RLock()
+        self.slot = threading.Semaphore(1)
+        self.flatpaks = flatpak_installed()
+        # Without Vulkan only light native games are worth offering.
+        tune = optimizer()
+        self.light = bool(tune) and subprocess.call([tune, "vulkan"]) != 0
+        if self.light:
+            self.catalog = [g for g in self.catalog if g.get("light")]
+
+    # -- description of every game
+
+    def games(self):
+        out = {}
+        manifests = steam_manifests()
+        for item in self.catalog:
+            g = dict(item, id=item["source"] + ":" + item["ref"], free=True)
+            if g["source"] == "flathub":
+                g["installed"] = g["ref"] in self.flatpaks
+            elif g["source"] == "torrent":
+                g["installed"] = os.path.exists(self.torrent_done(g))
+            out[g["id"]] = g
+        steam_ids = set(manifests) | {
+            i for i in steam_played_ids()
+            if self.cache.get("steam:" + i, {}).get("name")}
+        for appid in steam_ids:
+            gid = "steam:" + appid
+            name = manifests.get(appid, ("",))[0] \
+                or self.cache.get(gid, {}).get("name", appid)
+            out.setdefault(gid, {"id": gid, "source": "steam", "ref": appid,
+                                 "name": name})
+        for g in heroic_games() + local_games() + disc_games(self.flatpaks):
+            out[g["id"]] = g
+        for g in out.values():
+            if g["source"] == "steam":
+                g["status"] = manifests.get(
+                    g["ref"], ("", {"state": "absent"}))[1]
+                g["art"] = STEAM_ART % (g["ref"], "library_600x900.jpg")
+                g["hero"] = STEAM_ART % (g["ref"], "library_hero.jpg")
+            else:
+                extra = self.cache.get(g["id"], {})
+                g.setdefault("art", extra.get("art", ""))
+                g.setdefault("hero", extra.get("hero", ""))
+                g["status"] = {"state": "installed" if g.pop("installed", 0)
+                               else "absent"}
+            g["measured"] = measured(g)
+            self.add_live_status(g)
+        return out
+
+    def add_live_status(self, g):
+        with self.lock:
+            proc = self.running.get(g["id"])
+            if proc and proc.poll() is None:
+                g["status"] = {"state": "running"}
+            elif g["id"] in self.jobs:
+                g["status"] = dict(self.jobs[g["id"]].state)
+            elif g["id"] in self.errors:
+                g["status"]["error"] = self.errors[g["id"]]
+
+    def refresh_details(self):
+        """Fetch names and pictures that are not known yet."""
+        for item in self.catalog:
+            gid = "flathub:" + item.get("art_from", item["ref"])
+            own = item["source"] + ":" + item["ref"]
+            if item["source"] == "steam" or own in self.cache:
+                continue
+            try:
+                d = fetch_json("https://flathub.org/api/v2/appstream/"
+                               + gid.split(":", 1)[1])
+                shots = [s["src"] for shot in d.get("screenshots") or []
+                         for s in shot.get("sizes") or [] if s.get("src")]
+                self.cache[own] = {"art": d.get("icon") or "",
+                                   "hero": shots[0] if shots else ""}
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        known = set(steam_manifests())
+        for appid in sorted(steam_played_ids() - known):
+            gid = "steam:" + appid
+            if gid in self.cache:
+                continue
+            try:
+                d = fetch_json("https://store.steampowered.com/api/appdetails"
+                               "?filters=basic&appids=" + appid)
+                info = (d.get(appid) or {}).get("data") or {}
+                self.cache[gid] = {"name": info["name"]} \
+                    if info.get("type") == "game" else {}
+            except (OSError, ValueError, KeyError, AttributeError):
+                break  # rate limited: try again at the next start
+            time.sleep(1.5)
+        store(CACHE, self.cache)
+
+    # -- actions
+
+    def act(self, gid, action):
+        if action == "open":
+            return self.open_store(gid)
+        game = self.games().get(gid)
+        if not game:
+            raise KeyError(gid)
+        state = game["status"]["state"]
+        with self.lock:
+            self.errors.pop(gid, None)
+        if action == "install" and state == "absent":
+            self.install(game)
+        elif action == "cancel" and gid in self.jobs:
+            self.jobs[gid].cancel()
+        elif action == "play" and state == "installed":
+            self.play(game)
+        elif action == "remove" and state == "installed":
+            self.remove(game)
+
+    def open_store(self, gid):
+        if gid == "steam":
+            spawn(["steam"])
+        elif gid == "discs":
+            spawn(["xdg-open", PLAYSTATION])
+        elif gid == "heroic":
+            spawn(["flatpak", "run", HEROIC_APP])
+        else:
+            raise KeyError(gid)
+
+    def install(self, game):
+        source, ref = game["source"], game["ref"]
+        if source == "steam":
+            spawn(["steam", "steam://install/" + ref])
+        elif source in ("epic", "gog"):
+            self.heroic(game)
+        elif source in ("flathub", "torrent", "ps"):
+            with self.lock:
+                if game["id"] in self.jobs:
+                    return
+                self.jobs[game["id"]] = Job(game)
+                self.save_jobs()
+            threading.Thread(target=self.work, args=(game["id"],),
+                             daemon=True).start()
+
+    def heroic(self, game):
+        url = "heroic://launch?" + urllib.parse.urlencode(
+            {"appName": game["ref"], "runner": game["runner"]})
+        spawn(["flatpak", "run", HEROIC_APP, url])
+
+    def work(self, gid):
+        job = self.jobs[gid]
+        error = None
+        try:
+            with self.slot:
+                if not job.cancelled:
+                    job.state = {"state": "downloading", "pct": 0}
+                    error = self.download(job)
+        except Exception as e:  # shown to the player instead of vanishing
+            error = str(e)
+        with self.lock:
+            if error and not job.cancelled:
+                self.errors[gid] = error
+            del self.jobs[gid]
+            self.save_jobs()
+
+    def download(self, job):
+        game = job.game
+        if game["source"] in ("flathub", "ps"):
+            app = game.get("app", game["ref"])
+            subprocess.run(["flatpak", "remote-add", "--user",
+                            "--if-not-exists", "flathub", FLATHUB], check=True)
+            code, tail = job.run_command(["flatpak", "install", "--user", "-y",
+                                          "flathub", app])
+            self.flatpaks = flatpak_installed()
+            if code == 0 and app == RETROARCH:
+                self.fetch_ps1_core()
+        else:
+            folder = os.path.dirname(self.torrent_file(game))
+            os.makedirs(folder, exist_ok=True)
+            code, tail = job.run_command([
+                tool("aria2c"), "--dir=" + folder, "--follow-torrent=mem",
+                "--seed-time=0", "--continue=true", "--check-integrity=true",
+                "--summary-interval=0", "--file-allocation=none",
+                game["torrent"]])
+            if code == 0:
+                os.chmod(self.torrent_file(game), 0o755)
+                open(self.torrent_done(game), "w").close()
+        if code != 0:
+            lines = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", x).strip()
+                     for x in re.split(r"[\r\n]+", tail)]
+            lines = [x for x in lines if x]
+            return lines[-1][:200] if lines else "Yükləmə alınmadı"
+        return None
+
+    @staticmethod
+    def fetch_ps1_core():
+        req = urllib.request.Request(PS1_CORE_URL,
+                                     headers={"User-Agent": "game-library"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            archive = zipfile.ZipFile(io.BytesIO(r.read()))
+        os.makedirs(os.path.dirname(PS1_CORE), exist_ok=True)
+        with open(PS1_CORE + ".tmp", "wb") as f:
+            f.write(archive.read(os.path.basename(PS1_CORE)))
+        os.replace(PS1_CORE + ".tmp", PS1_CORE)
+
+    def play_disc(self, game):
+        """The command that opens a disc with its hidden emulator."""
+        cmd = ["flatpak", "run", "--nosocket=wayland", "--socket=x11",
+               "--filesystem=%s:ro" % PLAYSTATION, game["app"]]
+        if game["console"] == "PS1":
+            return cmd + ["-f", "-L", PS1_CORE, game["path"]]
+        bios = find_ps2_bios()
+        if not bios:
+            raise OSError("PS2 üçün konsolunun BIOS faylını "
+                          "Games/PlayStation/BIOS qovluğuna at")
+        prepare_ps2(bios, self.light)
+        return cmd + ["-batch", "-nogui", "-fullscreen", "--", game["path"]]
+
+    def play(self, game):
+        source, ref = game["source"], game["ref"]
+        tune = optimizer()
+        if source == "steam":
+            if tune and subprocess.call(["pgrep", "-x", "steam"],
+                                        stdout=subprocess.DEVNULL) != 0:
+                # Steam is closed, so its launch options can be updated now.
+                subprocess.call([tune, "sync"])
+            spawn(["steam", "steam://rungameid/" + ref])
+            return
+        if source in ("epic", "gog"):
+            self.heroic(game)
+            return
+        if source == "local":
+            self.running[game["id"]] = spawn(
+                ["gio", "launch", game["path"]],
+                {"OYUN_ID": game["id"], "OYUN_NAME": game["name"]})
+            return
+        if source == "flathub":
+            # X11 only: otherwise the game could open outside gamescope.
+            cmd = ["flatpak", "run", "--nosocket=wayland", "--socket=x11", ref]
+        elif source == "ps":
+            cmd = self.play_disc(game)
+        else:
+            cmd = [self.torrent_file(game)]
+        if tune:
+            cmd = [tune, "run", "--"] + cmd
+        self.running[game["id"]] = spawn(
+            cmd, {"OYUN_ID": game["id"], "OYUN_NAME": game["name"]})
+
+    def remove(self, game):
+        source, ref = game["source"], game["ref"]
+        if source == "steam":
+            spawn(["steam", "steam://uninstall/" + ref])
+        elif source == "flathub":
+            subprocess.call(["flatpak", "uninstall", "--user", "-y", ref])
+            self.flatpaks = flatpak_installed()
+        elif source == "torrent":
+            for path in (self.torrent_done(game), self.torrent_file(game)):
+                if os.path.exists(path):
+                    os.remove(path)
+        elif source in ("epic", "gog"):
+            self.open_store("heroic")
+
+    # -- files and unfinished downloads
+
+    @staticmethod
+    def torrent_file(game):
+        return os.path.join(GAMES, game["ref"], game["file"])
+
+    def torrent_done(self, game):
+        return self.torrent_file(game) + ".done"
+
+    def save_jobs(self):
+        store(JOBS, sorted(self.jobs))
+
+    def resume(self):
+        games = self.games()
+        for gid in load(JOBS, []):
+            if gid in games and games[gid]["status"]["state"] == "absent":
+                self.install(games[gid])
+
+
+# ------------------------------------------------------------------ web server
+
+def make_server(library, token, on_exit):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body=b"", kind="application/json"):
+            self.send_response(code)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; img-src https: data:; "
+                             "style-src 'unsafe-inline'; connect-src 'self'; "
+                             "script-src 'unsafe-inline'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            """Only our own page may talk to us, not other websites."""
+            host = "127.0.0.1:%d" % self.server.server_address[1]
+            given = self.headers.get("X-Token", "")
+            return self.headers.get("Host") == host and \
+                secrets.compare_digest(given.encode(), token.encode())
+
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            if url.path == "/":
+                with open(os.path.join(HERE, "index.html"), "rb") as f:
+                    return self.reply(200, f.read(), "text/html")
+            if url.path == "/api/games" and self.allowed():
+                games = sorted(library.games().values(),
+                               key=lambda g: g["name"].lower())
+                keep = ("id", "source", "name", "about", "art", "hero",
+                        "free", "status", "measured")
+                body = [{k: g[k] for k in keep if k in g} for g in games]
+                return self.reply(200, json.dumps(
+                    {"light": library.light, "games": body}).encode())
+            self.reply(403 if url.path.startswith("/api/") else 404)
+
+        def do_POST(self):
+            if not self.allowed():
+                return self.reply(403)
+            try:
+                size = min(int(self.headers.get("Content-Length", 0)), 10000)
+                data = json.loads(self.rfile.read(size))
+                if data["action"] == "exit":
+                    on_exit()
+                else:
+                    library.act(str(data["id"]), data["action"])
+                self.reply(200, b"{}")
+            except (KeyError, TypeError, ValueError):
+                self.reply(400)
+            except (OSError, subprocess.SubprocessError) as e:
+                self.reply(500, json.dumps({"error": str(e)}).encode())
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+def open_window(url):
+    """Show the page full screen, in its own browser profile."""
+    # Part of the system on Linux Mint; Ubuntu's snap cannot use our profile.
+    if shutil.which("firefox") and not os.path.exists("/snap/bin/firefox"):
+        browser, profile = ["firefox"], os.path.join(DATA, "firefox")
+    else:
+        browser = ["flatpak", "run", FIREFOX]
+        profile = os.path.join(HOME, ".var/app", FIREFOX, "oyun-kitabxana")
+    os.makedirs(profile, exist_ok=True)
+    return subprocess.Popen(
+        browser + ["--new-instance", "--profile", profile, "--kiosk", url],
+        start_new_session=True)
+
+
+def already_running():
+    info = load(RUNTIME, None)
+    if not info:
+        return None
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/games" % info["port"],
+            headers={"X-Token": info["token"]})
+        urllib.request.urlopen(req, timeout=10).close()
+        return "http://127.0.0.1:%d/#%s" % (info["port"], info["token"])
+    except (OSError, KeyError, TypeError):
+        return None
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    url = already_running()  # downloads may still be going on
+    if url:
+        return open_window(url).wait()
+
+    library = Library()
+    token = secrets.token_urlsafe(24)
+    window = []
+
+    def close():
+        if window and window[0].poll() is None:
+            os.killpg(window[0].pid, signal.SIGTERM)
+
+    server = make_server(library, token, close)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    store(RUNTIME, {"port": port, "token": token})
+    url = "http://127.0.0.1:%d/#%s" % (port, token)
+    for name in ("PS1", "PS2", "BIOS"):
+        os.makedirs(os.path.join(PLAYSTATION, name), exist_ok=True)
+    library.resume()
+    threading.Thread(target=library.refresh_details, daemon=True).start()
+    try:
+        if "--no-window" in sys.argv:
+            print(url, flush=True)
+            threading.Event().wait()
+        window.append(open_window(url))
+        window[0].wait()
+        while library.jobs:  # finish downloads after the screen is closed
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if load(RUNTIME, {}).get("port") == port:
+            os.remove(RUNTIME)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

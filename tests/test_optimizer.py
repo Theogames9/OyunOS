@@ -26,17 +26,21 @@ def gpu(vram=6000, vendor="nvidia"):
 def play(profile, gpu_fps, cpu_fps, know_load=True, temp=70):
     """Simulated machine: gpu_fps is what it renders at step 0."""
     possible = gpu_fps * oyun.STEPS[profile["step"]][2]
+    if profile.get("fg"):  # generating frames costs some GPU time
+        fps = 2 * min(30, possible * 0.8, cpu_fps)
+        return {"fps": fps, "low": fps * 0.97, "load": 90, "temp": temp}
     fps = min(profile["target"], possible, cpu_fps)
     return {"fps": fps, "low": fps * 0.97,
             "load": round(100 * fps / possible) if know_load else None,
             "temp": temp}
 
 
-def settle(profile, *args, runs=12, **kw):
+def settle(profile, *args, runs=12, fg=False, **kw):
     history = []
     for _ in range(runs):
-        profile = oyun.decide(profile, play(profile, *args, **kw))
-        history.append((profile["target"], profile["step"]))
+        profile = oyun.decide(profile, play(profile, *args, **kw), fg)
+        history.append((profile["target"], profile["step"],
+                        profile.get("fg", False)))
     return profile, history
 
 
@@ -82,12 +86,90 @@ class Decisions(unittest.TestCase):
     def test_always_settles_and_never_flips_back_and_forth(self):
         for vram, vendor in ((8000, "amd"), (6000, "nvidia"), (0, "intel")):
             for g in range(3, 200, 3):
-                for c in (25, 45, 70, 200):
+                for c, fg in ((25, 0), (45, 1), (70, 0), (200, 1), (200, 0)):
                     for known in (True, False):
                         _, h = settle(oyun.new_profile(gpu(vram, vendor),
                                                        SCREEN),
-                                      g, c, know_load=known, runs=20)
+                                      g, c, know_load=known, runs=20,
+                                      fg=bool(fg))
                         self.assertEqual(len(set(h[-6:])), 1, (g, c, h))
+
+    def test_heavy_game_goes_from_30_to_60_with_generated_frames(self):
+        start = oyun.new_profile(gpu(), SCREEN)
+        p, _ = settle(start, 20, 200, fg=True)
+        self.assertTrue(p["fg"])
+        self.assertGreaterEqual(p["last"]["low"], 55)
+        self.assertFalse(settle(start, 20, 200)[0].get("fg", False))
+
+    def test_frame_generation_is_dropped_when_too_heavy(self):
+        p, _ = settle(oyun.new_profile(gpu(), SCREEN), 10.5, 200, fg=True)
+        self.assertFalse(p.get("fg"))
+        self.assertEqual(p["target"], 30)
+
+    def test_second_start_is_already_upscaled(self):
+        p = oyun.new_profile(gpu(8000), SCREEN)
+        self.assertEqual(p["step"], 0)
+        p = oyun.decide(p, play(p, 35, 200))
+        self.assertGreater(p["step"], 1)
+
+    def test_old_card_gets_a_smaller_screen_mode(self):
+        text = ("Screen 0: minimum 8 x 8, current 1920 x 1080\n"
+                "VGA-0 disconnected (normal left inverted)\n"
+                "HDMI-0 connected primary 1920x1080+0+0 (normal) 521mm\n"
+                "   1920x1080     60.00*+  50.00\n"
+                "   1280x1024     60.02\n"
+                "   1280x720      60.00\n   1024x768      60.00\n")
+        self.assertEqual(oyun.screen_modes(text),
+                         ("HDMI-0", "1920x1080", ["1280x720"]))
+        self.assertIsNone(oyun.screen_modes(""))
+
+    def test_screen_mode_settles_for_old_cards(self):
+        widths = [1920, 1600, 1280, 1024]
+        for at_full, expected in ((90, 60), (30, 60), (16, 30), (9, 30)):
+            p = {"target": 60, "mode": 2}
+            seen = []
+            for _ in range(14):
+                possible = at_full * (1920 / widths[p["mode"]]) ** 2
+                p = oyun.decide_mode(p, min(p["target"], possible), 4)
+                seen.append((p["mode"], p["target"]))
+            self.assertEqual(len(set(seen[-3:])), 1, seen)
+            self.assertEqual(p["target"], expected, seen)
+
+    def test_library_reaches_a_flatpak_game(self):
+        cmd = oyun.add_to_command(["flatpak", "run", "x.Y"], {},
+                                  {"LD_PRELOAD": "/a.so"}, "/d")
+        self.assertEqual(cmd, ["flatpak", "run", "--filesystem=/d",
+                               "--env=LD_PRELOAD=/a.so", "x.Y"])
+        env = {"LD_PRELOAD": "/steam.so"}
+        self.assertEqual(oyun.add_to_command(["g"], env, {
+            "LD_PRELOAD": "/a.so"}, "/d"), ["g"])
+        self.assertEqual(env["LD_PRELOAD"], "/a.so:/steam.so")
+
+    def test_game_that_cannot_be_scaled_uses_screen_modes_next(self):
+        p = {"target": 60}
+        oyun.light_result(p, "0 60 0 25.0 1".split(), False, 0)
+        self.assertTrue(p["by_mode"])
+        p = {"target": 60}
+        oyun.light_result(p, "3 30 0 30.1 0".split(), False, 0)
+        self.assertEqual((p["target"], p["last"]["fps"]), (30, 30))
+        self.assertNotIn("by_mode", p)
+
+    def test_vulkan_detection(self):
+        real = ("GPU0:\n\tapiVersion = 1.4.1\n"
+                "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n")
+        cpu = ("GPU0:\n\tapiVersion = 1.4.1\n"
+               "\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n")
+        self.assertTrue(oyun.has_vulkan(real))
+        self.assertFalse(oyun.has_vulkan(cpu))
+        self.assertFalse(oyun.has_vulkan(""))
+
+    def test_frame_generation_applies_to_the_game_only(self):
+        p = dict(oyun.new_profile(gpu(), SCREEN), fg=True)
+        cmd = oyun.gamescope_command(p, SCREEN, "f", "x.so",
+                                     oyun.framegen_env(gpu()))
+        self.assertEqual(cmd[cmd.index("-r") + 1], "60")
+        self.assertFalse([a for a in cmd[:cmd.index("--")] if "LSFG" in a])
+        self.assertIn("LD_PRELOAD=x.so", cmd)
 
     def test_render_size_has_a_floor(self):
         self.assertEqual(oyun.render_size(SCREEN, 0), SCREEN)
@@ -108,7 +190,7 @@ class Files(unittest.TestCase):
     def test_vdf_adds_only_missing_options(self):
         new = oyun.vdf_attach(self.VDF, ["10", "20"])
         self.assertIn('-novid \\"a b\\"', new)
-        self.assertEqual(new.count("oyun-optimizer"), 1)
+        self.assertEqual(new.count(oyun.STEAM_OPTIONS), 1)
         self.assertIsNone(oyun.vdf_attach(new, ["10", "20"]))
 
     def test_damaged_vdf_is_refused(self):
@@ -173,6 +255,7 @@ class EndToEnd(unittest.TestCase):
                  "import importlib.machinery as m, sys\n"
                  "o = m.SourceFileLoader('o', %r).load_module()\n"
                  "o.WARMUP_SECONDS = 0\n"
+                 "o.vulkan_ok = lambda: True\n"
                  "sys.argv = ['x', 'run', '--', 'touch', %r]\n"
                  "sys.exit(o.main())" % (TOOL, t + "/played")], env=env)
             with open(t + "/.local/share/oyun-optimizer/profiles/"

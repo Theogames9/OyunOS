@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="az"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kitabxana</title>
+<style>
+*{box-sizing:border-box;margin:0}
+:root{--ink:#f2f4f3;--dim:#b9c4c1;--go:#f1b24a;--bg:#0f1716}
+body{font:clamp(15px,1.15vw,24px)/1.45 "Noto Sans","Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);height:100vh;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+#hero{position:fixed;inset:0;background:var(--bg) center/cover;opacity:0;transition:opacity .4s}
+#hero.on{opacity:1}
+#shade{position:fixed;inset:0;background:linear-gradient(90deg,#0f1716ee 8%,#0f171699 50%,#0f171633),linear-gradient(0deg,#0f1716 4%,#0f171600 45%)}
+main{position:relative;height:100vh;display:flex;flex-direction:column;padding:3.5vh 0 3vh}
+header{display:flex;align-items:center;gap:.4em;padding:0 4vw;flex-wrap:wrap}
+header button{padding:.45em .9em;border-radius:2em;color:var(--dim)}
+header button[aria-selected=true]{color:var(--ink);background:#ffffff22}
+#clock{margin-left:auto;font-variant-numeric:tabular-nums}
+#strip{display:flex;gap:1.1vw;padding:3vh 4vw;overflow-x:auto;scrollbar-width:none;align-items:center;height:32vh;flex:none}
+.tile{flex:none;width:9vw;min-width:104px;aspect-ratio:3/4;border-radius:.7em;background:#22302d center/cover;position:relative;overflow:hidden;transition:width .16s;text-align:center}
+.tile img{width:100%;height:100%;object-fit:cover;display:block}
+.tile.icon img{object-fit:contain;padding:18%}
+.tile b{position:absolute;inset:0;display:grid;place-items:center;padding:.6em;font-weight:600}
+.tile.sel{width:12vw;min-width:138px;outline:.22em solid var(--ink);outline-offset:.22em}
+.tile u{position:absolute;right:.5em;top:.5em;padding:.1em .55em;border-radius:1em;background:#0f1716d9;color:var(--go);text-decoration:none;font-size:.8em}
+.tile u.bad{color:#ffb49a}
+.tile i{position:absolute;left:8%;right:8%;bottom:6%;height:.4em;border-radius:1em;background:#0009;overflow:hidden}
+.tile i s{display:block;height:100%;background:var(--go)}
+#info{margin-top:auto;padding:0 4vw;max-width:60em}
+h1{font-size:2.7em;line-height:1.1;font-weight:650;text-wrap:balance}
+#about{color:var(--dim);margin:.5em 0 1.1em;min-height:1.45em}
+#acts{display:flex;gap:.7em;flex-wrap:wrap;min-height:3em}
+#acts button{padding:.7em 1.7em;border-radius:2em;background:#ffffff22}
+#acts button:first-child{background:var(--go);color:#1d1404;font-weight:650}
+#acts button.sel,button:focus-visible{outline:.2em solid var(--ink);outline-offset:.2em}
+#bar{height:.55em;background:#ffffff22;border-radius:1em;overflow:hidden;margin:.2em 0 1em;max-width:32em}
+#bar div{height:100%;background:var(--go);transition:width .5s}
+#msg{color:#ffb49a;min-height:1.45em;margin-top:.6em}
+footer{color:var(--dim);padding:2.5vh 4vw 0;font-size:.85em}
+[hidden]{display:none!important}
+@media(max-height:560px){#strip{height:38vh;padding:1.5vh 4vw}h1{font-size:1.8em}footer{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<div id="hero"></div><div id="shade"></div>
+<main>
+<header id="tabs" role="tablist"></header>
+<div id="strip"></div>
+<section id="info"><h1 id="name"></h1><p id="about"></p><div id="bar" hidden><div></div></div><div id="acts"></div><p id="msg" role="status"></p></section>
+<footer>Oxlar və ya geympad: seç &nbsp; Enter / A: təsdiq &nbsp; Q, E / LB, RB: bölmə</footer>
+</main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s), token=location.hash.slice(1);
+let TABS=[["mine","Oyunlarım"],["free","Pulsuz oyunlar"],["ps","PlayStation"],["steam","Steam"],["shops","Epic və GOG"]];
+const SOURCE={steam:"Steam",epic:"Epic Games",gog:"GOG",flathub:"Pulsuz oyun",torrent:"Pulsuz oyun, rəsmi torrent",local:"Kompüterdəki oyun",ps:"Öz diskin"};
+let games=[],tab="mine",sel=0,act=0,row="games",confirming=null,note="",chosen=false,heroUrl="";
+const busy=g=>["queued","downloading"].includes(g.status.state), ready=g=>["installed","running"].includes(g.status.state);
+function list(){
+  if(tab=="mine"){const l=games.filter(g=>ready(g)||busy(g));return l.length?l:[{special:"free",name:"Kitabxana boşdur",about:"Pulsuz oyunlara bax və birini yüklə",label:"Pulsuz oyunlara keç"}]}
+  if(tab=="free")return games.filter(g=>g.free);
+  if(tab=="ps"){const l=games.filter(g=>g.source=="ps");return l.length?l:[{special:"discs",name:"PlayStation oyunların",about:"Öz disklərinin nüsxəsini Games/PlayStation/PS1 və ya PS2 qovluğuna at, oyun burada görünəcək",label:"Qovluğu aç"}]}
+  if(tab=="steam")return games.filter(g=>g.source=="steam").concat({special:"steam",name:"Steam",about:"Hesabına daxil ol və ya bütün Steam oyunlarını aç",label:"Steam-i aç"});
+  return games.filter(g=>g.source=="epic"||g.source=="gog").concat({special:"heroic",name:"Epic və GOG",about:"Hesabına bir dəfə daxil ol, oyunların bura düşəcək",label:"Heroic-i aç"});
+}
+const speed=b=>b>=1048576?(b/1048576).toFixed(1)+" MB/s":Math.round(b/1024)+" KB/s";
+function actions(g){
+  if(g.special)return[[g.label,"open"]];
+  if(confirming==g.id)return[["Bəli, sil","remove"],["Xeyr","keep"]];
+  const s=g.status.state;
+  if(s=="running")return[["Oyun açıqdır","none"]];
+  if(s=="installed")return[["Oyna","play"]].concat(["local","ps"].includes(g.source)?[]:[["Sil","ask"]]);
+  if(busy(g))return["flathub","torrent","ps"].includes(g.source)?[["Ləğv et","cancel"]]:[["Steam-də bax","store"]];
+  return[["Yüklə","install"]];
+}
+function describe(g){
+  if(g.special)return g.about;
+  const s=g.status;
+  if(confirming==g.id)return"Bu oyun kompüterdən silinsin?";
+  if(s.state=="queued")return"Növbədədir, əvvəlki yükləmə bitəndə başlayacaq";
+  if(s.state=="downloading")return["Yüklənir "+(s.pct||0)+"%",s.speed&&speed(s.speed),s.eta&&"qalıb "+s.eta].filter(Boolean).join("  ·  ");
+  const m=g.measured;return[SOURCE[g.source],g.about,m&&m.fps+" FPS, "+(m.smooth?"rahat gedir":"bu kart üçün ağırdır")].filter(Boolean).join("  ·  ");
+}
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+const tiles=new Map();
+function tile(g){
+  const key=g.id||"open-"+g.special;let t=tiles.get(key);
+  if(!t){
+    t=el("button","tile");t.tabIndex=-1;t.append(el("b","",g.name));t.title=g.name;
+    if(g.art&&/^https:/.test(g.art)){const i=new Image;i.alt="";i.onload=()=>{t.querySelector("b").replaceWith(i)};i.src=g.art;if(g.source=="flathub"||g.source=="torrent")t.classList.add("icon")}
+    if(g.id&&!g.art)return t;
+    tiles.set(key,t);
+  }
+  return t;
+}
+function draw(){
+  const l=list();sel=Math.max(0,Math.min(sel,l.length-1));const g=l[sel],a=actions(g);act=Math.min(act,a.length-1);
+  $("#tabs").replaceChildren(...TABS.map(([id,n])=>{const b=el("button","",n);b.setAttribute("role","tab");b.setAttribute("aria-selected",id==tab);b.onclick=()=>go(id);return b}),el("span","",""),Object.assign(el("button","","Çıx"),{onclick:leave}));
+  const c=el("span","",new Date().toLocaleTimeString("az",{hour:"2-digit",minute:"2-digit"}));c.id="clock";$("#tabs").children[TABS.length].replaceWith(c);
+  const nodes=l.map((x,i)=>{const t=tile(x);t.classList.toggle("sel",i==sel);t.onclick=()=>{sel=i;act=0;confirming=null;note="";draw()};
+    let p=t.querySelector("i");if(x.status&&busy(x)){if(!p){p=el("i");p.append(el("s"));t.append(p)}p.firstChild.style.width=(x.status.pct||0)+"%"}else if(p)p.remove();let u=t.querySelector("u");if(x.measured){if(!u){u=el("u");t.append(u)}u.textContent=x.measured.fps+" FPS";u.className=x.measured.smooth?"":"bad"}else if(u)u.remove();return t});
+  const strip=$("#strip");if(nodes.length!=strip.children.length||nodes.some((n,i)=>n!=strip.children[i]))strip.replaceChildren(...nodes);
+  const t=nodes[sel];strip.scrollLeft=Math.max(0,t.offsetLeft-innerWidth*.3);
+  $("#name").textContent=g.name;$("#about").textContent=describe(g);
+  const down=g.status&&busy(g);$("#bar").hidden=!down;if(down)$("#bar div").style.width=(g.status.pct||0)+"%";
+  const old=$("#acts");a.forEach(([n,what],i)=>{let b=old.children[i];if(!b){b=el("button");old.append(b)}b.textContent=n;b.tabIndex=-1;b.className=row=="acts"&&i==act?"sel":"";b.onclick=()=>run(g,what)});while(old.children.length>a.length)old.lastChild.remove();
+  $("#msg").textContent=note||(g.status&&g.status.error?"Xəta: "+g.status.error:"");
+  const h=g.hero&&/^https:/.test(g.hero)?g.hero:"";if(h!=heroUrl){heroUrl=h;$("#hero").classList.remove("on");if(h){const i=new Image;i.onload=()=>{if(heroUrl==h){$("#hero").style.backgroundImage="url("+JSON.stringify(h)+")";$("#hero").classList.add("on")}};i.src=h}}
+}
+function go(id){tab=id;sel=act=0;row="games";confirming=null;note="";draw()}
+async function post(id,action){
+  try{const r=await fetch("/api/action",{method:"POST",headers:{"X-Token":token},body:JSON.stringify({id,action})});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);return true}
+  catch(e){note="Alınmadı: "+e.message;draw();return false}
+}
+const leave=()=>post("","exit");
+async function run(g,what){
+  if(what=="ask"){confirming=g.id;act=1;row="acts";return draw()}
+  if(what=="keep"){confirming=null;act=0;return draw()}
+  if(what=="none")return;
+  if(what=="open"&&g.special=="free")return go("free");
+  confirming=null;act=0;
+  const text={play:"Açılır…",install:["steam","epic","gog"].includes(g.source)?"Mağaza pəncərəsində təsdiqlə":"",remove:"Silinir…"}[what]||"";
+  note=text;draw();
+  const id=what=="open"?g.special:what=="store"?"steam":g.id;
+  if(await post(id,what=="store"?"open":what)&&text)setTimeout(()=>{if(note==text){note="";draw()}},5000);
+  poll();
+}
+let polling=false;
+async function poll(){
+  if(polling)return;polling=true;
+  try{
+    const keep=list()[sel],r=await fetch("/api/games",{headers:{"X-Token":token}});if(!r.ok)throw 0;const d=await r.json();games=d.games;if(d.light)TABS=TABS.slice(0,3);
+    if(!chosen){chosen=true;if(!games.some(ready))tab="free"}
+    else if(keep&&keep.id){const i=list().findIndex(g=>g.id==keep.id);if(i>=0)sel=i}
+    if(note.startsWith("Proqramla"))note="";
+  }catch{note="Proqramla əlaqə kəsildi"}
+  polling=false;draw();
+}
+function input(k){
+  const l=list(),a=actions(l[sel]);
+  if(k=="prev"||k=="next"){const i=TABS.findIndex(t=>t[0]==tab);return go(TABS[(i+(k=="next"?1:TABS.length-1))%TABS.length][0])}
+  if(k=="left"||k=="right"){const d=k=="right"?1:-1;if(row=="acts")act=Math.max(0,Math.min(a.length-1,act+d));else{sel=Math.max(0,Math.min(l.length-1,sel+d));act=0;note="";confirming=null}}
+  if(k=="down")row="acts";
+  if(k=="up"||k=="back"){row="games";confirming=null}
+  if(k=="ok")return row=="acts"?run(l[sel],a[act][1]):(row="acts",draw());
+  draw();
+}
+const KEYS={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down",Enter:"ok"," ":"ok",Escape:"back",Backspace:"back",q:"prev",e:"next"};
+addEventListener("keydown",ev=>{const k=KEYS[ev.key]||KEYS[ev.key.toLowerCase()];if(k&&!ev.ctrlKey&&!ev.altKey){ev.preventDefault();input(k)}});
+const PAD={0:"ok",1:"back",4:"prev",5:"next",12:"up",13:"down",14:"left",15:"right"},held={};
+function pads(){
+  // Ignore the gamepad while a game is in front of this window.
+  const now=performance.now(),on=new Set;
+  if(document.hasFocus())for(const p of navigator.getGamepads?.()||[]){if(!p)continue;
+    for(const b in PAD)if(p.buttons[b]?.pressed)on.add(PAD[b]);
+    if(p.axes[0]<-.6)on.add("left");if(p.axes[0]>.6)on.add("right");if(p.axes[1]<-.6)on.add("up");if(p.axes[1]>.6)on.add("down")}
+  for(const k of on){if(!held[k]){held[k]=now+400;input(k)}else if(now>held[k]&&k!="ok"&&k!="back"){held[k]=now+130;input(k)}}
+  for(const k in held)if(!on.has(k))delete held[k];
+  requestAnimationFrame(pads);
+}
+draw();poll();setInterval(poll,1500);pads();
+</script></body></html>

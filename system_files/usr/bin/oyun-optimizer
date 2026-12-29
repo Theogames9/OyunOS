@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -23,8 +24,13 @@ HOME = os.path.expanduser("~")
 # Fixed path on purpose: Heroic's sandbox changes XDG_DATA_HOME.
 DATA = os.path.join(HOME, ".local/share/oyun-optimizer")
 PROFILES = os.path.join(DATA, "profiles")
+GL_DIR = os.path.join(DATA, "gl")
 SELF_COPY = os.path.join(DATA, "oyun-optimizer")
-STEAM_OPTIONS = "/usr/bin/oyun-optimizer run -- %command%"
+# Part of the system image, or installed for one user on plain Bazzite.
+COMMAND = "/usr/bin/oyun-optimizer"
+if not os.path.exists(COMMAND):
+    COMMAND = SELF_COPY
+STEAM_OPTIONS = COMMAND + " run -- %command%"
 
 # (render scale divisor, graphics preset 0-3, estimated speed-up), best first.
 STEPS = [
@@ -124,6 +130,33 @@ def detect_screen():
     return 1920, 1080
 
 
+def vulkan_ok():
+    """False only when we are sure that no real GPU offers Vulkan 1.3."""
+    if not shutil.which("vulkaninfo"):
+        return True
+    return has_vulkan(output_of("vulkaninfo", "--summary"))
+
+
+def has_vulkan(summary):
+    for block in re.split(r"^GPU\d+:", summary, flags=re.M)[1:]:
+        version = re.search(r"apiVersion\s*=\s*(\d+)\.(\d+)", block)
+        if version and (int(version[1]), int(version[2])) >= (1, 3) \
+                and "DEVICE_TYPE_CPU" not in block:
+            return True
+    return False
+
+
+def framegen_ready():
+    """lsfg-vk is installed and the player owns Lossless Scaling."""
+    layer = HOME + "/.local/share/vulkan/implicit_layer.d/" \
+                   "VkLayer_LSFGVK_frame_generation.json"
+    return os.path.exists(layer) and any(
+        glob.glob(root + "/steamapps/common/Lossless Scaling/*.dll")
+        for root in [HOME + "/.local/share/Steam"] + re.findall(
+            r'"path"\s+"([^"]+)"', read(
+                HOME + "/.local/share/Steam/steamapps/libraryfolders.vdf")))
+
+
 # ---------------------------------------------------------------- decisions
 
 def new_profile(gpu, screen):
@@ -147,10 +180,11 @@ def estimate_step(fps, step, target, last):
     return None
 
 
-def decide(profile, result):
+def decide(profile, result, can_generate=False):
     """Return an updated profile from one measured session.
 
     result: fps (median), low (25th percentile), load, temp (may be None).
+    can_generate: a steady 30 may be turned into 60 with generated frames.
     """
     p = json.loads(json.dumps(profile))
     p["runs"] += 1
@@ -161,6 +195,18 @@ def decide(profile, result):
     hot = result["temp"] is not None and result["temp"] >= HOT_CELSIUS
     reached = low >= target * 0.92
 
+    if p.get("fg"):
+        # The game renders 30 and every second shown frame is generated.
+        if low >= 55 and not hot:
+            p["status"] = "hazır, 30 FPS 60-a çıxarılıb"
+        elif step < len(STEPS) - 1 and not hot:
+            p["step"] = step + 1
+            p["status"] = "60 FPS üçün tənzimlənir"
+        else:
+            p["fg"], p["nofg"] = False, True
+            p["status"] = "kadr generasiyası bu kart üçün ağırdır, 30 FPS"
+        return p
+
     if reached and not hot:
         p["status"] = "hazır"
         if target == 30 and not p["no60"] and (load is None or load < 45):
@@ -170,6 +216,9 @@ def decide(profile, result):
                 and step - 1 not in failed:
             p["step"] = step - 1
             p["status"] = "ehtiyat var, keyfiyyət artırılır"
+        elif target == 30 and can_generate and not p.get("nofg"):
+            p["fg"] = True
+            p["status"] = "30 sabitdir, 60-a çıxarılır"
         return p
 
     if step not in failed:
@@ -235,6 +284,9 @@ def write_atomic(path, text):
 
 
 def game_identity(cmd, env):
+    if env.get("OYUN_ID"):  # started from the game library
+        return (re.sub(r"\W", "_", env["OYUN_ID"]),
+                env.get("OYUN_NAME", env["OYUN_ID"]), cmd[-1])
     exe = next((a for a in reversed(cmd) if a.lower().endswith(".exe")),
                cmd[0])
     name = os.path.splitext(os.path.basename(exe.replace("\\", "/")))[0]
@@ -395,24 +447,152 @@ class Meter(threading.Thread):
         }
 
 
-def gamescope_command(profile, screen, fifo, preload):
+def framegen_env(gpu):
+    env = {"LSFGVK_ENV": "1", "LSFGVK_MULTIPLIER": "2"}
+    if gpu["vram"] < 6500:  # the older model has a cheaper mode
+        env.update(LSFGVK_MODEL="lsfg-3.1", LSFGVK_PERFORMANCE_MODE="1")
+    return env
+
+
+def gamescope_command(profile, screen, fifo, preload, game_env=None):
     w, h = render_size(screen, profile["step"])
     cmd = ["gamescope", "-f", "-W", str(screen[0]), "-H", str(screen[1]),
-           "-w", str(w), "-h", str(h), "-r", str(profile["target"]),
+           "-w", str(w), "-h", str(h), "-r",
+           "60" if profile.get("fg") else str(profile["target"]),
            "-T", fifo]
     if (w, h) != tuple(screen):
         cmd += ["-F", "fsr", "--fsr-sharpness", "5"]
     cmd.append("--")
-    if preload:
-        # The Steam overlay belongs to the game, not to gamescope.
-        cmd += ["env", "LD_PRELOAD=" + preload]
+    # The Steam overlay and frame generation belong to the game, not gamescope.
+    inner = dict(game_env or {}, **({"LD_PRELOAD": preload} if preload else {}))
+    if inner:
+        cmd += ["env"] + ["%s=%s" % kv for kv in sorted(inner.items())]
     return cmd
+
+
+def screen_modes(xrandr):
+    """(output, current mode, smaller modes) from the text of xrandr, or None.
+
+    The monitor enlarges a smaller picture by itself, at no cost to the card.
+    """
+    for block in re.split(r"^(?=\S)", xrandr, flags=re.M):
+        head = re.match(r"(\S+) connected (?:primary )?(\d+)x(\d+)\+", block)
+        if not head:
+            continue
+        w, h = int(head[2]), int(head[3])
+        modes = {(int(a), int(b)) for a, b in
+                 re.findall(r"^\s+(\d+)x(\d+)\s", block, re.M)}
+        fits = sorted((m for m in modes if 800 <= m[0] < w
+                       and abs(m[0] / m[1] - w / h) < 0.03), reverse=True)
+        if (w, h) in modes:
+            return (head[1], "%dx%d" % (w, h), ["%dx%d" % m for m in fits])
+    return None
+
+
+def decide_mode(profile, fps, count):
+    """Choose the screen mode for the next start of a game."""
+    p = dict(profile, last={"fps": round(fps)})
+    i, slow = p["mode"], set(p.get("slow", []))
+    if fps >= p["target"] * 0.95:
+        p["status"] = "hazır"
+        if i > 0 and i - 1 not in slow:
+            p["mode"] = i - 1
+            p["status"] = "ehtiyat ola bilər, daha aydın görüntü sınanır"
+        return p
+    slow.add(i)
+    if i < count - 1:
+        p["mode"] = i + 1
+        p["status"] = "növbəti açılışda ekran ölçüsü azaldılacaq"
+    elif p["target"] == 60:
+        # Even the smallest picture is too slow for 60: a steady 30 instead.
+        p["target"], p["mode"], slow = 30, min(1, count - 1), set()
+        p["status"] = "növbəti açılışda sabit 30 FPS"
+    else:
+        p["status"] = "kart bu oyun üçün zəifdir"
+    p["slow"] = sorted(slow)
+    return p
+
+
+def add_to_command(cmd, env, extra, folder):
+    """Give extra variables to a game, also through flatpak's sandbox."""
+    if cmd[:2] == ["flatpak", "run"]:
+        return cmd[:2] + ["--filesystem=" + folder] + \
+            ["--env=%s=%s" % kv for kv in sorted(extra.items())] + cmd[2:]
+    if env.get("LD_PRELOAD") and "LD_PRELOAD" in extra:
+        extra = dict(extra, LD_PRELOAD=extra["LD_PRELOAD"] + ":"
+                     + env["LD_PRELOAD"])
+    env.update(extra)
+    return cmd
+
+
+def run_light(cmd, env, key, profile, windows):
+    """Upscaling for cards without Vulkan.
+
+    glscale.so scales native games while they run. Windows games, and native
+    ones it cannot scale, get a smaller screen mode chosen from the frame rate
+    of the previous start.
+    """
+    state = os.path.join(GL_DIR, key + ".txt")
+    libs = [p for p in (GL_DIR + "/glscale64.so", GL_DIR + "/glscale32.so")
+            if os.path.exists(p)]
+    by_mode = windows or not libs or profile.get("by_mode", False)
+    screen = screen_modes(output_of("xrandr", "--query")) if by_mode else None
+    modes = [screen[1]] + screen[2] if screen else []
+    if by_mode:
+        if "mode" not in profile:
+            near = [abs(int(m.split("x")[0]) - 1280) for m in modes]
+            profile.update(target=60, mode=near.index(min(near)) if near else 0)
+        profile["mode"] = min(profile["mode"], max(len(modes) - 1, 0))
+        write_atomic(state, "0 %d 0 0 1\n" % profile["target"])
+    extra = {}
+    if libs:
+        extra = {"LD_PRELOAD": ":".join(libs), "OYUN_GL_STATE": state,
+                 "OYUN_GL_SCALE": "0" if by_mode else "1"}
+        os.makedirs(GL_DIR, exist_ok=True)
+        cmd = add_to_command(cmd, env, extra, GL_DIR)
+    before = os.stat(state).st_mtime_ns if os.path.exists(state) else 0
+
+    small = modes[profile["mode"]] if modes else None
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        if small and small != screen[1]:
+            subprocess.call(["xrandr", "--output", screen[0], "--mode", small])
+        return subprocess.call(cmd, env=env)
+    finally:
+        if small and small != screen[1]:
+            subprocess.call(["xrandr", "--output", screen[0],
+                             "--mode", screen[1]])
+        measured = os.path.exists(state) and \
+            os.stat(state).st_mtime_ns != before
+        light_result(profile, read(state).split() if measured else [],
+                     by_mode, len(modes))
+        save_profile(key, profile)
+
+
+def light_result(profile, state, by_mode, count):
+    """Learn from the file that glscale.so left behind."""
+    fps = float(state[3]) if len(state) == 5 else 0
+    if by_mode:
+        if fps and count:
+            profile.update(decide_mode(profile, fps, count))
+        elif not fps:
+            profile["status"] = "FPS ölçülə bilmədi"
+    elif not state or state[4] == "1":
+        profile["by_mode"] = True
+        profile["status"] = "növbəti açılışda ekran ölçüsü azaldılacaq"
+    else:
+        percent = (100, 85, 77, 67, 59, 50, 50)[int(state[0])]
+        profile["target"] = int(state[1])
+        profile["last"] = {"fps": round(fps)}
+        profile["status"] = "OpenGL ilə %d%% ölçüdən böyüdülür" % percent
 
 
 def run_game(cmd, extra_env=None):
     env = dict(os.environ, **(extra_env or {}))
+    light = not vulkan_ok()
     # Already inside the console session, or gamescope is missing.
-    if env.get("GAMESCOPE_WAYLAND_DISPLAY") or not shutil.which("gamescope"):
+    if env.get("GAMESCOPE_WAYLAND_DISPLAY") or \
+            not (light or shutil.which("gamescope")):
         return subprocess.call(cmd, env=env)
 
     gpu, screen = detect_gpu(), detect_screen()
@@ -422,8 +602,19 @@ def run_game(cmd, extra_env=None):
     if not profile["enabled"] or profile["direct"]:
         return subprocess.call(cmd, env=env)
 
+    if light:
+        profile["status"] = "köhnə kart: ekran ölçüsü oyun vaxtı azaldılır"
+        save_profile(key, profile)
+        env.setdefault("PROTON_USE_WINED3D", "1")
+        windows = any(a.lower().endswith(".exe") for a in cmd)
+        return run_light(cmd, env, key, profile, windows)
+
     folder = env.get("STEAM_COMPAT_INSTALL_PATH") or os.path.dirname(exe)
-    for k, v in upscaler_env(gpu, has_anticheat(folder)).items():
+    anticheat = has_anticheat(folder)
+    can_generate = not anticheat and framegen_ready()
+    if profile.get("fg") and not can_generate:
+        profile["fg"] = False
+    for k, v in upscaler_env(gpu, anticheat).items():
         env.setdefault(k, v)
     apply_unreal(env, exe, profile["step"], gpu["vram"])
 
@@ -435,7 +626,9 @@ def run_game(cmd, extra_env=None):
         preload = env.pop("LD_PRELOAD", "")
         started = time.monotonic()
         code = subprocess.call(
-            gamescope_command(profile, screen, fifo, preload) + cmd, env=env)
+            gamescope_command(profile, screen, fifo, preload,
+                              framegen_env(gpu) if profile.get("fg") else {})
+            + cmd, env=env)
         meter.stop.set()
         meter.join(10)
 
@@ -450,7 +643,7 @@ def run_game(cmd, extra_env=None):
 
     result = meter.result()
     if result:
-        save_profile(key, decide(profile, result))
+        save_profile(key, decide(profile, result, can_generate))
     return code
 
 
@@ -480,8 +673,8 @@ def add_shortcut(exe):
     quoted = re.sub(r'(["`$\\])', r"\\\1", exe).replace("\\", "\\\\") \
         .replace("%", "%%")
     text = ("[Desktop Entry]\nType=Application\nName=%s\n"
-            "Exec=/usr/bin/oyun-optimizer exe \"%s\"\n"
-            "Icon=applications-games\nCategories=Game;\n" % (name, quoted))
+            "Exec=%s exe \"%s\"\n"
+            "Icon=applications-games\nCategories=Game;\n" % (name, COMMAND, quoted))
     filename = "oyunos-%s.desktop" % hashlib.sha1(exe.encode()).hexdigest()[:10]
     desktop = output_of("xdg-user-dir", "DESKTOP") or HOME + "/Desktop"
     for folder in (HOME + "/.local/share/applications", desktop):
@@ -497,10 +690,17 @@ def run_exe(path):
     env = {"WINEPREFIX": prefix, "GAMEID": "umu-default",
            "PROTONPATH": "GE-Proton"}
     os.chdir(os.path.dirname(path))
+    tool = "umu-run"
+    if not vulkan_ok() and shutil.which("wine"):
+        # Plain Wine draws Direct3D with OpenGL. Keep its files apart.
+        tool, prefix = "wine", os.path.join(HOME, "Games/Windows-kohne")
+        env = {"WINEPREFIX": prefix, "WINEDEBUG": "-all",
+               "WINEDLLOVERRIDES": "winemenubuilder.exe=d"}
+        os.makedirs(prefix, exist_ok=True)
     if path.lower().endswith(".msi"):
-        cmd = ["umu-run", "msiexec", "/i", path]
+        cmd = [tool, "msiexec", "/i", path]
     else:
-        cmd = ["umu-run", path]
+        cmd = [tool, path]
     if is_game_exe(path):
         return run_game(cmd, env)
     before = find_exes(prefix)
@@ -649,7 +849,7 @@ def sync_lutris():
         data = yaml.safe_load(read(path)) or {}
         system = data.setdefault("system", {})
         if not system.get("prefix_command"):
-            system["prefix_command"] = "/usr/bin/oyun-optimizer run --"
+            system["prefix_command"] = COMMAND + " run --"
             if os.path.exists(path):
                 backup(path)
             write_atomic(path, yaml.safe_dump(data, allow_unicode=True))
@@ -688,7 +888,7 @@ def status(gui):
         w, h = render_size(p["screen"], p["step"])
         last = "%s FPS" % p["last"]["fps"] if p["last"] else "-"
         lines.append("%s [%s]\n  hədəf %d FPS, %dx%d -> %dx%d, son ölçmə %s\n"
-                     "  %s" % (p.get("name", key), key, p["target"], w, h,
+                     "  %s" % (p.get("name", key), key, 60 if p.get("fg") else p["target"], w, h,
                                *p["screen"], last,
                                p["status"] if p["enabled"] else "söndürülüb"))
     text = "\n\n".join(lines) or "Hələ oyun açılmayıb."
@@ -718,6 +918,7 @@ def main():
     sub.add_parser("run").add_argument("cmd", nargs=argparse.REMAINDER)
     sub.add_parser("exe").add_argument("file")
     sub.add_parser("sync")
+    sub.add_parser("vulkan", help="exit 0 if upscaling can work here")
     sub.add_parser("status").add_argument("--gui", action="store_true")
     for name in ("on", "off", "reset"):
         sub.add_parser(name).add_argument("game")
@@ -731,6 +932,8 @@ def main():
         return run_exe(a.file)
     if a.action == "sync":
         return sync()
+    if a.action == "vulkan":
+        return 0 if vulkan_ok() else 1
     if a.action == "status":
         return status(a.gui)
     return change(a.game, a.action)

@@ -3,7 +3,32 @@
 Windows kimi istifadə olunan, oyunları özü tənzimləyən sistem. Bazası Bazzite-dir (Fedora Linux).
 "OyunOS" müvəqqəti addır.
 
-**Vəziyyət:** ilk layihə. ISO hələ yığılmayıb, real kompüterdə sınanmayıb. Vacib fayllar olan diskə qurma.
+**Vəziyyət:** ilk layihə, real oyun kompüterində hələ sınanmayıb.
+
+## Quraşdırmaq (Bazzite, Linux Mint, Ubuntu)
+
+Hazır Linux-da terminalı aç və yaz (sudo yazma):
+
+    curl -fsSL https://raw.githubusercontent.com/Theogames9/OyunOS/main/install.sh | bash
+
+Masaüstündə **Oyun Kitabxanası** yaranır. Yeniləmək üçün eyni əmri təkrar et.
+
+- **Yüklə** oyunu arxa fonda yükləyir, bitəndə **Oyna** çıxır. Proqramı bağlasan da yükləmə davam edir.
+- Pulsuz oyunlar Flathub-dan və rəsmi torrentdən, Steam, Epic və GOG oyunları öz hesabından gəlir.
+- Öz PS1 və PS2 disklərinin nüsxəsini `Games/PlayStation/PS1` və `PS2` qovluğuna at.
+  PS2 üçün konsolunun BIOS faylı `Games/PlayStation/BIOS` qovluğunda olmalıdır.
+- Hər oyunun yanında son ölçülmüş FPS görünür.
+
+### Vulkan-ı olmayan köhnə kartlar (məsələn GT 420)
+
+Quraşdırıcı bunu özü görür və `glscale` alətini qurur. Linux oyunlarını kiçik ölçüdə çəkdirib
+FSR 1-in EASU filtri ilə böyüdür, ölçünü oyun vaxtı FPS-ə görə seçir. Windows oyunları Wine ilə
+açılır, onlarda ekran ölçüsü hər açılışdan sonra ölçülən FPS-ə görə dəyişir.
+DLSS və kadr generasiyası bu kartlarda yoxdur.
+
+# Ayrıca sistem image-i (sınaq)
+
+Aşağıdakı ISO yolu hazırda işləmir, yuxarıdakı quraşdırıcıdan istifadə et.
 
 ## Tələblər
 
@@ -89,7 +114,8 @@ Yeni Steam/Epic oyunu alətə launcher bağlı olanda qoşulur (5 dəqiqədə bi
     oyun-optimizer off <profil>  # bu oyuna qarışma
     oyun-optimizer reset <profil>
 
-**Hələ yoxdur:** avtomatik kadr generasiyası. Oyunun öz DLSS/FSR Frame Generation düyməsi işləyir.
+**Kadr generasiyası:** Steam-dən Lossless Scaling alınıbsa və `ujust get-lsfg install` işlədilibsə,
+sabit 30 FPS alınan oyunlar 60-a çıxarılır. Anti-cheat olan oyunlarda işə düşmür.
 
 ## Sınaq
 
